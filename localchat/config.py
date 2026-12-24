@@ -1,0 +1,37 @@
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+
+
+@dataclass(frozen=True)
+class Config:
+    telegram_token: str | None
+    default_model: str
+    num_ctx_override: int | None
+    log_dir: Path
+    log_level: str
+
+
+def _int_or_none(name: str) -> int | None:
+    value = os.getenv(name, "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise SystemExit(f"{name} in .env must be a whole number, got: {value!r}")
+
+
+def load_config() -> Config:
+    return Config(
+        telegram_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
+        default_model=os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+        num_ctx_override=_int_or_none("NUM_CTX"),
+        log_dir=ROOT / "logs",
+        log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    )

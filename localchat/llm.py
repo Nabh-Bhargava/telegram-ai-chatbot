@@ -54,3 +54,12 @@ class OllamaLLM:
                     f"Run: ollama pull {model}"
                 ) from e
             raise LLMError(f"Ollama returned an error: {e.error}") from e
+    async def list_models(self) -> list[dict]:
+        try:
+            response = await self._client.list()
+        except (ConnectionError, httpx.TransportError) as e:
+            log.error("Cannot reach Ollama: %s", e)
+            raise LLMError(
+                "I can't reach Ollama. Open the Ollama app and try again."
+            ) from e
+        return [{"name": m.model, "size": m.size or 0} for m in response.models]

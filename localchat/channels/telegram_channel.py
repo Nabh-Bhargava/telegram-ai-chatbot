@@ -1,7 +1,8 @@
+import html
 import logging
 
 from telegram import Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, NetworkError
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
@@ -43,15 +44,33 @@ class TelegramChannel(Channel):
         log.info("Telegram channel started. Press Ctrl+C to stop.")
         self._app.run_polling()
 
-    async def send(self, chat_id: int, text: str) -> int:
-        sent = await self._app.bot.send_message(chat_id=chat_id, text=text)
+    @staticmethod
+    def _html(text: str, footer: str) -> str:
+        # Escape the model's text so characters like < and & can't break the formatting
+        return f"{html.escape(text)}\n\n<i>{html.escape(footer)}</i>"
+
+    async def send(self, chat_id: int, text: str, footer: str = "") -> int:
+        if footer:
+            sent = await self._app.bot.send_message(
+                chat_id=chat_id, text=self._html(text, footer), parse_mode=ParseMode.HTML
+            )
+        else:
+            sent = await self._app.bot.send_message(chat_id=chat_id, text=text)
         return sent.message_id
 
-    async def edit(self, chat_id: int, message_id: int, text: str) -> None:
+    async def edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:
         try:
-            await self._app.bot.edit_message_text(
-                chat_id=chat_id, message_id=message_id, text=text
-            )
+            if footer:
+                await self._app.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=self._html(text, footer),
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await self._app.bot.edit_message_text(
+                    chat_id=chat_id, message_id=message_id, text=text
+                )
         except BadRequest as e:
             if "not modified" not in str(e).lower():
                 raise

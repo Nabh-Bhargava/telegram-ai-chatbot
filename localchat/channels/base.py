@@ -26,11 +26,11 @@ class Channel(ABC):
         """Start listening. Call handler(message) for every incoming message."""
 
     @abstractmethod
-    async def send(self, chat_id: int, text: str) -> int:
-        """Send a message and return its id."""
+    async def send(self, chat_id: int, text: str, footer: str = "") -> int:
+        """Send a message and return its id. The footer is shown in small italics."""
 
     @abstractmethod
-    async def edit(self, chat_id: int, message_id: int, text: str) -> None:
+    async def edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:
         """Replace the text of a message already sent (used for streaming)."""
 
     @abstractmethod

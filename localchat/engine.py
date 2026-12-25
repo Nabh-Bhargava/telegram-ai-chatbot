@@ -1,5 +1,6 @@
 import logging
 import time
+from dataclasses import dataclass
 
 from .channels.base import Channel, Message
 from .config import Config
@@ -9,16 +10,25 @@ log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
 EDIT_INTERVAL = 1.5  # seconds between edits while streaming
-TG_LIMIT = 4000  # Telegram allows 4096 characters per message
+TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
 
 HELP_TEXT = (
     "Commands:\n"
     "/models - list installed models\n"
     "/use <model> - switch model, e.g. /use llama3.2:3b\n"
     "/reset - forget this conversation\n"
+    "/usage - show token usage\n"
     "/help - show this message\n\n"
     "Anything else you type is sent to the AI."
 )
+
+
+@dataclass
+class Usage:
+    prompt_tokens: int = 0
+    reply_tokens: int = 0
+    replies: int = 0
+    last_context: int = 0  # tokens in the context after the latest reply
 
 
 class ChatEngine:
@@ -28,6 +38,7 @@ class ChatEngine:
         self.model = config.default_model
         self.num_ctx = config.num_ctx_override or 4096
         self.history: dict[int, list[dict]] = {}  # chat_id -> messages
+        self.usage: dict[int, Usage] = {}  # chat_id -> counters
 
     async def handle(self, msg: Message) -> None:
         if msg.is_command:
@@ -42,6 +53,7 @@ class ChatEngine:
             "start": self._cmd_start,
             "help": self._cmd_help,
             "reset": self._cmd_reset,
+            "usage": self._cmd_usage,
             "models": self._cmd_models,
             "use": self._cmd_use,
         }
@@ -68,7 +80,24 @@ class ChatEngine:
 
     async def _cmd_reset(self, msg: Message) -> None:
         self.history.pop(msg.chat_id, None)
+        usage = self.usage.get(msg.chat_id)
+        if usage:
+            usage.last_context = 0  # lifetime totals are kept
         await self.channel.send(msg.chat_id, "Done. I've forgotten this conversation.")
+
+    async def _cmd_usage(self, msg: Message) -> None:
+        u = self.usage.get(msg.chat_id, Usage())
+        await self.channel.send(
+            msg.chat_id,
+            f"Model: {self.model}\n"
+            f"Replies: {u.replies}\n"
+            f"Prompt tokens: {u.prompt_tokens:,}\n"
+            f"Reply tokens: {u.reply_tokens:,}\n"
+            f"Total tokens: {u.prompt_tokens + u.reply_tokens:,}\n"
+            f"Context now: {u.last_context:,} / {self.num_ctx:,} "
+            f"({u.last_context * 100 // self.num_ctx}%)\n\n"
+            "There is no limit. This is just for information.",
+        )
 
     async def _cmd_models(self, msg: Message) -> None:
         models = await self.llm.list_models()
@@ -105,9 +134,16 @@ class ChatEngine:
 
     # ---------- chat ----------
 
-    async def _safe_edit(self, chat_id: int, message_id: int, text: str) -> None:
+    def _footer(self, stats, usage: Usage) -> str:
+        return (
+            f"{self.model} · {stats.reply_tokens:,} reply · "
+            f"{usage.prompt_tokens + usage.reply_tokens:,} total used · "
+            f"ctx {usage.last_context:,}/{self.num_ctx:,}"
+        )
+
+    async def _safe_edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:
         try:
-            await self.channel.edit(chat_id, message_id, text)
+            await self.channel.edit(chat_id, message_id, text, footer)
         except Exception as e:  # a failed mid-stream edit is not worth crashing for
             log.debug("Edit skipped: %s", e)
 
@@ -149,14 +185,25 @@ class ChatEngine:
 
         history.append({"role": "assistant", "content": text})
 
-        # Final text: the first part replaces the streamed message, the rest follows.
-        parts = [text[i : i + TG_LIMIT] for i in range(0, len(text), TG_LIMIT)]
-        await self._safe_edit(chat_id, sent_id, parts[0])
-        for extra in parts[1:]:
-            await self.channel.send(chat_id, extra)
-
+        footer = ""
         if stats:
+            usage = self.usage.setdefault(chat_id, Usage())
+            usage.prompt_tokens += stats.prompt_tokens
+            usage.reply_tokens += stats.reply_tokens
+            usage.replies += 1
+            usage.last_context = stats.prompt_tokens + stats.reply_tokens
+            footer = self._footer(stats, usage)
             log.info(
                 "Reply done: model=%s prompt_tokens=%d reply_tokens=%d",
                 self.model, stats.prompt_tokens, stats.reply_tokens,
             )
+
+        # The footer goes on the last part of the reply.
+        parts = [text[i : i + TG_LIMIT] for i in range(0, len(text), TG_LIMIT)]
+        if len(parts) == 1:
+            await self._safe_edit(chat_id, sent_id, parts[0], footer)
+        else:
+            await self._safe_edit(chat_id, sent_id, parts[0])
+            for extra in parts[1:-1]:
+                await self.channel.send(chat_id, extra)
+            await self.channel.send(chat_id, parts[-1], footer)

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from .channels.base import Channel, Message
 from .config import Config
+from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
 from .llm import LLMError, OllamaLLM
 
 log = logging.getLogger(__name__)
@@ -36,7 +37,9 @@ class ChatEngine:
         self.channel = channel
         self.llm = llm
         self.model = config.default_model
-        self.num_ctx = config.num_ctx_override or 4096
+        self.num_ctx_override = config.num_ctx_override
+        self.num_ctx = config.num_ctx_override or FALLBACK_CTX
+        self._ctx_model = None  # model the context size was last computed for
         self.history: dict[int, list[dict]] = {}  # chat_id -> messages
         self.usage: dict[int, Usage] = {}  # chat_id -> counters
 
@@ -86,6 +89,7 @@ class ChatEngine:
         await self.channel.send(msg.chat_id, "Done. I've forgotten this conversation.")
 
     async def _cmd_usage(self, msg: Message) -> None:
+        await self._update_ctx()       
         u = self.usage.get(msg.chat_id, Usage())
         await self.channel.send(
             msg.chat_id,
@@ -133,6 +137,25 @@ class ChatEngine:
         await self.channel.send(msg.chat_id, f"Now using {name}.")
 
     # ---------- chat ----------
+    async def _update_ctx(self) -> None:
+        if self._ctx_model == self.model:
+            return
+        if self.num_ctx_override:
+            self.num_ctx = self.num_ctx_override
+            self._ctx_model = self.model
+            return
+        try:
+            sizes = {m["name"]: m["size"] for m in await self.llm.list_models()}
+        except LLMError:
+            return  # keep the current value; the chat will show the real error
+        size = sizes.get(self.model, 0)
+        ram = get_total_ram()
+        self.num_ctx = choose_num_ctx(ram, size) if size else FALLBACK_CTX
+        self._ctx_model = self.model
+        log.info(
+            "Context size set to %d for %s (model %.1f GB, RAM %.1f GB)",
+            self.num_ctx, self.model, size / 1e9, ram / 1e9,
+        )
 
     def _footer(self, stats, usage: Usage) -> str:
         return (
@@ -148,6 +171,7 @@ class ChatEngine:
             log.debug("Edit skipped: %s", e)
 
     async def _reply(self, msg: Message) -> None:
+        await self._update_ctx()
         chat_id = msg.chat_id
         history = self.history.setdefault(chat_id, [])
         history.append({"role": "user", "content": msg.text})

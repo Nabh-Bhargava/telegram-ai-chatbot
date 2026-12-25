@@ -8,3 +8,5 @@ private/
 logs/
 *.log
 *.gguf
+data/
+*.db

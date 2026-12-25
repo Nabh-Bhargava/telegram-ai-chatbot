@@ -5,6 +5,7 @@ from .config import load_config
 from .engine import ChatEngine
 from .llm import OllamaLLM
 from .logging_setup import setup_logging
+from .storage import Storage
 
 log = logging.getLogger("localchat")
 
@@ -15,9 +16,10 @@ def main():
     if not config.telegram_token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing. Add it to .env")
 
+    store = Storage(config.db_path)
     channel = TelegramChannel(config.telegram_token)
-    engine = ChatEngine(channel, OllamaLLM(), config)
-    log.info("Starting with model %s, context %d", engine.model, engine.num_ctx)
+    engine = ChatEngine(channel, OllamaLLM(), config, store)
+    log.info("Starting with model %s, database %s", engine.model, config.db_path)
     channel.run(engine.handle)
 
 

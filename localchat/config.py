@@ -14,6 +14,7 @@ class Config:
     default_model: str
     num_ctx_override: int | None
     log_dir: Path
+    db_path: Path
     log_level: str
 
 
@@ -33,5 +34,6 @@ def load_config() -> Config:
         default_model=os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
         num_ctx_override=_int_or_none("NUM_CTX"),
         log_dir=ROOT / "logs",
+        db_path=ROOT / "data" / "chat.db",
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
     )

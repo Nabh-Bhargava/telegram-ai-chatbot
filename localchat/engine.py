@@ -1,11 +1,11 @@
 import logging
 import time
-from dataclasses import dataclass
 
 from .channels.base import Channel, Message
 from .config import Config
 from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
 from .llm import LLMError, OllamaLLM
+from .storage import Storage, Usage
 
 log = logging.getLogger(__name__)
 
@@ -17,31 +17,23 @@ HELP_TEXT = (
     "Commands:\n"
     "/models - list installed models\n"
     "/use <model> - switch model, e.g. /use llama3.2:3b\n"
-    "/reset - forget this conversation\n"
+    "/reset - forget this conversation (totals are kept)\n"
+    "/forget - delete everything, including totals\n"
     "/usage - show token usage\n"
     "/help - show this message\n\n"
     "Anything else you type is sent to the AI."
 )
 
 
-@dataclass
-class Usage:
-    prompt_tokens: int = 0
-    reply_tokens: int = 0
-    replies: int = 0
-    last_context: int = 0  # tokens in the context after the latest reply
-
-
 class ChatEngine:
-    def __init__(self, channel: Channel, llm: OllamaLLM, config: Config):
+    def __init__(self, channel: Channel, llm: OllamaLLM, config: Config, store: Storage):
         self.channel = channel
         self.llm = llm
+        self.store = store
         self.model = config.default_model
         self.num_ctx_override = config.num_ctx_override
         self.num_ctx = config.num_ctx_override or FALLBACK_CTX
         self._ctx_model = None  # model the context size was last computed for
-        self.history: dict[int, list[dict]] = {}  # chat_id -> messages
-        self.usage: dict[int, Usage] = {}  # chat_id -> counters
 
     async def handle(self, msg: Message) -> None:
         if msg.is_command:
@@ -56,6 +48,7 @@ class ChatEngine:
             "start": self._cmd_start,
             "help": self._cmd_help,
             "reset": self._cmd_reset,
+            "forget": self._cmd_forget,
             "usage": self._cmd_usage,
             "models": self._cmd_models,
             "use": self._cmd_use,
@@ -82,15 +75,23 @@ class ChatEngine:
         await self.channel.send(msg.chat_id, HELP_TEXT)
 
     async def _cmd_reset(self, msg: Message) -> None:
-        self.history.pop(msg.chat_id, None)
-        usage = self.usage.get(msg.chat_id)
-        if usage:
-            usage.last_context = 0  # lifetime totals are kept
+        self.store.reset_chat(msg.chat_id)  # history and summary go, totals stay
         await self.channel.send(msg.chat_id, "Done. I've forgotten this conversation.")
 
+    async def _cmd_forget(self, msg: Message) -> None:
+        if msg.args.strip().lower() != "confirm":
+            await self.channel.send(
+                msg.chat_id,
+                "This permanently deletes the chat history, summary and usage totals.\n"
+                "To continue, send: /forget confirm",
+            )
+            return
+        self.store.forget_chat(msg.chat_id)
+        await self.channel.send(msg.chat_id, "Everything has been deleted.")
+
     async def _cmd_usage(self, msg: Message) -> None:
-        await self._update_ctx()       
-        u = self.usage.get(msg.chat_id, Usage())
+        await self._update_ctx()
+        u = self.store.get_usage(msg.chat_id)
         await self.channel.send(
             msg.chat_id,
             f"Model: {self.model}\n"
@@ -137,6 +138,7 @@ class ChatEngine:
         await self.channel.send(msg.chat_id, f"Now using {name}.")
 
     # ---------- chat ----------
+
     async def _update_ctx(self) -> None:
         if self._ctx_model == self.model:
             return
@@ -173,9 +175,12 @@ class ChatEngine:
     async def _reply(self, msg: Message) -> None:
         await self._update_ctx()
         chat_id = msg.chat_id
-        history = self.history.setdefault(chat_id, [])
-        history.append({"role": "user", "content": msg.text})
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+        history = self.store.get_active_messages(chat_id)
+        messages = (
+            [{"role": "system", "content": SYSTEM_PROMPT}]
+            + history
+            + [{"role": "user", "content": msg.text}]
+        )
 
         await self.channel.typing(chat_id)
         sent_id = None
@@ -198,24 +203,26 @@ class ChatEngine:
                     await self._safe_edit(chat_id, sent_id, text[:TG_LIMIT])
                     last_edit = now
         except LLMError as e:
-            history.pop()  # forget the question that failed
+            # nothing was saved, so the failed question is simply not in the history
             await self.channel.send(chat_id, f"⚠️ {e}")
             return
 
         if not text.strip():
-            history.pop()
             await self.channel.send(chat_id, "⚠️ The model returned an empty reply. Try again.")
             return
 
-        history.append({"role": "assistant", "content": text})
+        # Save the exchange only after a successful reply.
+        self.store.add_message(chat_id, "user", msg.text)
+        self.store.add_message(chat_id, "assistant", text)
 
         footer = ""
         if stats:
-            usage = self.usage.setdefault(chat_id, Usage())
+            usage = self.store.get_usage(chat_id)
             usage.prompt_tokens += stats.prompt_tokens
             usage.reply_tokens += stats.reply_tokens
             usage.replies += 1
             usage.last_context = stats.prompt_tokens + stats.reply_tokens
+            self.store.save_usage(chat_id, usage)
             footer = self._footer(stats, usage)
             log.info(
                 "Reply done: model=%s prompt_tokens=%d reply_tokens=%d",

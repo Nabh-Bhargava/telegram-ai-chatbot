@@ -25,14 +25,17 @@ class OllamaLLM:
         self._client = ollama.AsyncClient()
 
     async def stream_chat(
-        self, model: str, messages: list[dict], num_ctx: int
+        self, model: str, messages: list[dict], num_ctx: int, max_tokens: int | None = None
     ) -> AsyncIterator[Chunk]:
+        options = {"num_ctx": num_ctx}
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens  # only used for chat titles
         try:
             stream = await self._client.chat(
                 model=model,
                 messages=messages,
                 stream=True,
-                options={"num_ctx": num_ctx},
+                options=options,
             )
             async for part in stream:
                 yield Chunk(
@@ -54,6 +57,7 @@ class OllamaLLM:
                     f"Run: ollama pull {model}"
                 ) from e
             raise LLMError(f"Ollama returned an error: {e.error}") from e
+
     async def list_models(self) -> list[dict]:
         try:
             response = await self._client.list()

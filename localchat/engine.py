@@ -8,6 +8,7 @@ from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
 from .storage import Conversation, Storage, Usage
+from .titles import TitleNamer
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class ChatEngine:
         self._ctx_model = None  # model the context size was last computed for
         self._shown_ids: list[int] = []  # order of the last /chats list
         self._confirmations = Confirmations()
+        self.titles = TitleNamer(llm, store)
 
     async def handle(self, msg: Message) -> None:
         # Owner lock: this must stay first, before any processing.
@@ -176,6 +178,7 @@ class ChatEngine:
         await self.channel.send(msg.chat_id, f"Renamed \"{conv.name}\" to \"{name}\".")
 
     async def _cmd_reset(self, msg: Message) -> None:
+        await self.titles.stop()
         conv = self.store.active_conversation()
         self.store.reset_conversation(conv.id)
         await self.channel.send(msg.chat_id, f"Done. \"{conv.name}\" is now empty.")
@@ -212,6 +215,7 @@ class ChatEngine:
         )
 
     async def _delete(self, chat_id: int, pending: Pending) -> None:
+        await self.titles.stop()
         if pending.is_all:
             self.store.forget_all()
             # database backups also contain old messages
@@ -323,6 +327,7 @@ class ChatEngine:
             log.debug("Edit skipped: %s", e)
 
     async def _reply(self, msg: Message) -> None:
+        await self.titles.stop()  # your message always wins over a title
         conv = self.store.active_conversation()
         await self._update_ctx(conv.model)
         chat_id = msg.chat_id
@@ -387,3 +392,5 @@ class ChatEngine:
             for extra in parts[1:-1]:
                 await self.channel.send(chat_id, extra)
             await self.channel.send(chat_id, parts[-1], footer)
+
+        self.titles.start(conv.id, self.num_ctx)  # runs after the reply is sent

@@ -3,6 +3,7 @@ import time
 
 from .channels.base import Channel, Message
 from .config import Config
+from .confirmations import TIMEOUT_SECONDS, Confirmations, Pending
 from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
@@ -14,6 +15,7 @@ SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
 EDIT_INTERVAL = 1.5  # seconds between edits while streaming
 TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
 CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
+EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
 
 HELP_TEXT = (
     "Chats:\n"
@@ -22,7 +24,9 @@ HELP_TEXT = (
     "/switch <number or name> - switch chat\n"
     "/rename <name> - rename this chat\n"
     "/rename <number> | <name> - rename another chat\n"
-    "/reset - empty this chat (totals are kept)\n\n"
+    "/reset - empty this chat (totals are kept)\n"
+    "/forget - delete this chat\n"
+    "/forget all - delete all chats and totals\n\n"
     "Other:\n"
     "/models - list installed models\n"
     "/use <model> - change this chat's model\n"
@@ -41,12 +45,18 @@ class ChatEngine:
         self.channel = channel
         self.llm = llm
         self.store = store
+        self.owner_id = config.owner_id
         self.num_ctx_override = config.num_ctx_override
         self.num_ctx = config.num_ctx_override or FALLBACK_CTX
         self._ctx_model = None  # model the context size was last computed for
         self._shown_ids: list[int] = []  # order of the last /chats list
+        self._confirmations = Confirmations()
 
     async def handle(self, msg: Message) -> None:
+        # Owner lock: this must stay first, before any processing.
+        if self.owner_id is None or msg.user_id != self.owner_id:
+            log.warning("Ignored a message from user id %d (not OWNER_ID)", msg.user_id)
+            return
         if msg.button:
             await self._button(msg)
         elif msg.is_command:
@@ -93,6 +103,14 @@ class ChatEngine:
             await self._switch_to(msg.chat_id, conv)
         elif action == "page":
             await self._show_chats(msg.chat_id, int(value))
+        elif action in ("confirm", "cancel"):
+            pending = self._confirmations.take(msg.chat_id, time.monotonic(), token=int(value))
+            if pending is None:
+                await self.channel.send(msg.chat_id, EXPIRED)
+            elif action == "cancel":
+                await self.channel.send(msg.chat_id, "Cancelled. Nothing was deleted.")
+            else:
+                await self._delete(msg.chat_id, pending)
 
     async def _cmd_start(self, msg: Message) -> None:
         conv = self.store.active_conversation()
@@ -162,8 +180,56 @@ class ChatEngine:
         self.store.reset_conversation(conv.id)
         await self.channel.send(msg.chat_id, f"Done. \"{conv.name}\" is now empty.")
 
+    # ---------- delete ----------
+
     async def _cmd_forget(self, msg: Message) -> None:
-        await self.channel.send(msg.chat_id, "/forget is being rebuilt. It returns in the next step.")
+        words = msg.args.lower().split()
+        if words in (["confirm"], ["all", "confirm"]):
+            pending = self._confirmations.take(
+                msg.chat_id, time.monotonic(), is_all=words[0] == "all"
+            )
+            if pending is None:
+                await self.channel.send(msg.chat_id, EXPIRED)
+            else:
+                await self._delete(msg.chat_id, pending)
+            return
+
+        if not words:
+            conv = self.store.active_conversation()
+            target = conv.id
+            warning = f"Permanently delete the chat \"{conv.name}\" and its messages?"
+        elif words == ["all"]:
+            target = None
+            warning = "Permanently delete ALL chats, summaries and usage totals?"
+        else:
+            raise ConversationError("Use /forget or /forget all")
+
+        pending = self._confirmations.ask(msg.chat_id, target, time.monotonic())
+        await self.channel.send_choices(
+            msg.chat_id,
+            f"{warning}\nThis expires in {TIMEOUT_SECONDS} seconds.",
+            [("Delete", f"confirm:{pending.token}"), ("Cancel", f"cancel:{pending.token}")],
+        )
+
+    async def _delete(self, chat_id: int, pending: Pending) -> None:
+        if pending.is_all:
+            self.store.forget_all()
+            # database backups also contain old messages
+            for backup in self.store.path.parent.glob(self.store.path.name + ".bak*"):
+                backup.unlink(missing_ok=True)
+            self._shown_ids = []
+            await self.channel.send(chat_id, "Everything has been deleted.")
+            return
+        conv = self.store.get_conversation(pending.conversation_id)
+        if conv is None:
+            await self.channel.send(chat_id, "⚠️ That chat no longer exists.")
+            return
+        now_active = self.store.delete_conversation(conv.id)
+        await self.channel.send(
+            chat_id, f"Deleted \"{conv.name}\". You are now in \"{now_active.name}\"."
+        )
+
+    # ---------- info and models ----------
 
     async def _cmd_usage(self, msg: Message) -> None:
         conv = self.store.active_conversation()

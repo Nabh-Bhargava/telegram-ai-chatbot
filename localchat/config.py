@@ -16,6 +16,7 @@ class Config:
     log_dir: Path
     db_path: Path
     log_level: str
+    owner_id: int | None
 
 
 def _int_or_none(name: str) -> int | None:
@@ -36,4 +37,5 @@ def load_config() -> Config:
         log_dir=ROOT / "logs",
         db_path=ROOT / "data" / "chat.db",
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        owner_id=_int_or_none("OWNER_ID"),
     )

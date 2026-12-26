@@ -4,25 +4,36 @@ import time
 from .channels.base import Channel, Message
 from .config import Config
 from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
+from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
-from .storage import Storage, Usage
+from .storage import Conversation, Storage, Usage
 
 log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
 EDIT_INTERVAL = 1.5  # seconds between edits while streaming
 TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
+CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
 
 HELP_TEXT = (
-    "Commands:\n"
+    "Chats:\n"
+    "/new [name] - start a new chat\n"
+    "/chats - list chats, tap one to switch\n"
+    "/switch <number or name> - switch chat\n"
+    "/rename <name> - rename this chat\n"
+    "/rename <number> | <name> - rename another chat\n"
+    "/reset - empty this chat (totals are kept)\n\n"
+    "Other:\n"
     "/models - list installed models\n"
-    "/use <model> - switch model, e.g. /use llama3.2:3b\n"
-    "/reset - forget this conversation (totals are kept)\n"
-    "/forget - delete everything, including totals\n"
+    "/use <model> - change this chat's model\n"
     "/usage - show token usage\n"
     "/help - show this message\n\n"
     "Anything else you type is sent to the AI."
 )
+
+
+def short(name: str, limit: int = 30) -> str:
+    return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
 
 
 class ChatEngine:
@@ -30,23 +41,29 @@ class ChatEngine:
         self.channel = channel
         self.llm = llm
         self.store = store
-        self.model = config.default_model
         self.num_ctx_override = config.num_ctx_override
         self.num_ctx = config.num_ctx_override or FALLBACK_CTX
         self._ctx_model = None  # model the context size was last computed for
+        self._shown_ids: list[int] = []  # order of the last /chats list
 
     async def handle(self, msg: Message) -> None:
-        if msg.is_command:
+        if msg.button:
+            await self._button(msg)
+        elif msg.is_command:
             await self._command(msg)
         else:
             await self._reply(msg)
 
-    # ---------- commands ----------
+    # ---------- commands and buttons ----------
 
     async def _command(self, msg: Message) -> None:
         handlers = {
             "start": self._cmd_start,
             "help": self._cmd_help,
+            "new": self._cmd_new,
+            "chats": self._cmd_chats,
+            "switch": self._cmd_switch,
+            "rename": self._cmd_rename,
             "reset": self._cmd_reset,
             "forget": self._cmd_forget,
             "usage": self._cmd_usage,
@@ -61,46 +78,110 @@ class ChatEngine:
             return
         try:
             await handler(msg)
-        except LLMError as e:
+        except (ConversationError, LLMError) as e:
             await self.channel.send(msg.chat_id, f"⚠️ {e}")
 
+    async def _button(self, msg: Message) -> None:
+        action, _, value = msg.button.partition(":")
+        if not value.isdecimal():
+            return
+        if action == "switch":
+            conv = self.store.get_conversation(int(value))
+            if conv is None:
+                await self.channel.send(msg.chat_id, "⚠️ That chat no longer exists. See /chats.")
+                return
+            await self._switch_to(msg.chat_id, conv)
+        elif action == "page":
+            await self._show_chats(msg.chat_id, int(value))
+
     async def _cmd_start(self, msg: Message) -> None:
+        conv = self.store.active_conversation()
         await self.channel.send(
             msg.chat_id,
             f"Hi! I'm a chatbot running on your own laptop.\n"
-            f"Current model: {self.model}\n\n{HELP_TEXT}",
+            f"Current chat: {conv.name}\nModel: {conv.model}\n\n{HELP_TEXT}",
         )
 
     async def _cmd_help(self, msg: Message) -> None:
         await self.channel.send(msg.chat_id, HELP_TEXT)
 
+    async def _cmd_new(self, msg: Message) -> None:
+        current = self.store.active_conversation()
+        name = " ".join(msg.args.split())
+        conv = self.store.create_conversation(name=name or None, model=current.model)
+        await self.channel.send(msg.chat_id, f"Started a new chat: {conv.name}")
+
+    def _listed(self) -> list[Conversation]:
+        """Chats in the order last shown, so numbers stay the same."""
+        convs = self.store.list_conversations()
+        by_id = {c.id: c for c in convs}
+        shown = [by_id.pop(i) for i in self._shown_ids if i in by_id]
+        return shown + list(by_id.values())
+
+    async def _show_chats(self, chat_id: int, start: int = 0) -> None:
+        if start == 0:
+            self._shown_ids = [c.id for c in self.store.list_conversations()]
+        convs = self._listed()
+        active_id = self.store.active_conversation().id
+        now = time.time()
+        end = start + CHATS_PER_PAGE
+        choices = [
+            (chat_label(number, conv, active_id, now), f"switch:{conv.id}")
+            for number, conv in enumerate(convs[start:end], start=start + 1)
+        ]
+        if end < len(convs):
+            choices.append(("Older chats ▸", f"page:{end}"))
+        await self.channel.send_choices(chat_id, "Your chats (tap to switch):", choices)
+
+    async def _cmd_chats(self, msg: Message) -> None:
+        await self._show_chats(msg.chat_id)
+
+    async def _switch_to(self, chat_id: int, conv: Conversation) -> None:
+        self.store.set_active(conv.id)
+        count = self.store.message_count(conv.id)
+        await self.channel.send(chat_id, f"Switched to: {conv.name}\n{count} messages · {conv.model}")
+
+    async def _cmd_switch(self, msg: Message) -> None:
+        conv = find_conversation(msg.args, self._listed())
+        await self._switch_to(msg.chat_id, conv)
+
+    async def _cmd_rename(self, msg: Message) -> None:
+        number, name = parse_rename(msg.args)
+        if number is None:
+            conv = self.store.active_conversation()
+        else:
+            convs = self._listed()
+            if number > len(convs):
+                raise ConversationError(f"There's no chat number {number}. See /chats.")
+            conv = convs[number - 1]
+        self.store.rename_conversation(conv.id, name)
+        await self.channel.send(msg.chat_id, f"Renamed \"{conv.name}\" to \"{name}\".")
+
     async def _cmd_reset(self, msg: Message) -> None:
-        self.store.reset_chat(msg.chat_id)  # history and summary go, totals stay
-        await self.channel.send(msg.chat_id, "Done. I've forgotten this conversation.")
+        conv = self.store.active_conversation()
+        self.store.reset_conversation(conv.id)
+        await self.channel.send(msg.chat_id, f"Done. \"{conv.name}\" is now empty.")
 
     async def _cmd_forget(self, msg: Message) -> None:
-        if msg.args.strip().lower() != "confirm":
-            await self.channel.send(
-                msg.chat_id,
-                "This permanently deletes the chat history, summary and usage totals.\n"
-                "To continue, send: /forget confirm",
-            )
-            return
-        self.store.forget_chat(msg.chat_id)
-        await self.channel.send(msg.chat_id, "Everything has been deleted.")
+        await self.channel.send(msg.chat_id, "/forget is being rebuilt. It returns in the next step.")
 
     async def _cmd_usage(self, msg: Message) -> None:
-        await self._update_ctx()
-        u = self.store.get_usage(msg.chat_id)
+        conv = self.store.active_conversation()
+        await self._update_ctx(conv.model)
+        u = self.store.get_usage(conv.id)
+        total = self.store.get_lifetime_usage()
         await self.channel.send(
             msg.chat_id,
-            f"Model: {self.model}\n"
+            f"This chat: {conv.name}\n"
+            f"Model: {conv.model}\n"
             f"Replies: {u.replies}\n"
-            f"Prompt tokens: {u.prompt_tokens:,}\n"
-            f"Reply tokens: {u.reply_tokens:,}\n"
-            f"Total tokens: {u.prompt_tokens + u.reply_tokens:,}\n"
+            f"Tokens: {u.prompt_tokens + u.reply_tokens:,} "
+            f"({u.prompt_tokens:,} prompt, {u.reply_tokens:,} reply)\n"
             f"Context now: {u.last_context:,} / {self.num_ctx:,} "
             f"({u.last_context * 100 // self.num_ctx}%)\n\n"
+            f"All chats:\n"
+            f"Replies: {total.replies}\n"
+            f"Tokens: {total.prompt_tokens + total.reply_tokens:,}\n\n"
             "There is no limit. This is just for information.",
         )
 
@@ -111,18 +192,20 @@ class ChatEngine:
                 msg.chat_id, "No models installed yet. On your laptop run: ollama pull llama3.2:3b"
             )
             return
+        current = self.store.active_conversation().model
         lines = []
         for m in models:
-            mark = "▶ " if m["name"] == self.model else "   "
+            mark = "▶ " if m["name"] == current else "   "
             lines.append(f"{mark}{m['name']} ({m['size'] / 1e9:.1f} GB)")
         await self.channel.send(
             msg.chat_id, "Installed models:\n" + "\n".join(lines) + "\n\nSwitch with /use <name>"
         )
 
     async def _cmd_use(self, msg: Message) -> None:
+        conv = self.store.active_conversation()
         name = msg.args.strip()
         if not name:
-            await self.channel.send(msg.chat_id, f"Current model: {self.model}\nUsage: /use <model>")
+            await self.channel.send(msg.chat_id, f"Current model: {conv.model}\nUsage: /use <model>")
             return
         installed = {m["name"] for m in await self.llm.list_models()}
         if name not in installed and f"{name}:latest" in installed:
@@ -133,36 +216,37 @@ class ChatEngine:
                 f"⚠️ '{name}' is not installed. Send /models to see what you have.",
             )
             return
-        self.model = name
-        log.info("Model switched to %s", name)
-        await self.channel.send(msg.chat_id, f"Now using {name}.")
+        self.store.set_model(conv.id, name)
+        log.info("Model for conversation %d set to %s", conv.id, name)
+        await self.channel.send(msg.chat_id, f"This chat now uses {name}.")
 
     # ---------- chat ----------
 
-    async def _update_ctx(self) -> None:
-        if self._ctx_model == self.model:
+    async def _update_ctx(self, model: str) -> None:
+        if self._ctx_model == model:
             return
         if self.num_ctx_override:
             self.num_ctx = self.num_ctx_override
-            self._ctx_model = self.model
+            self._ctx_model = model
             return
         try:
             sizes = {m["name"]: m["size"] for m in await self.llm.list_models()}
         except LLMError:
             return  # keep the current value; the chat will show the real error
-        size = sizes.get(self.model, 0)
+        size = sizes.get(model, 0)
         ram = get_total_ram()
         self.num_ctx = choose_num_ctx(ram, size) if size else FALLBACK_CTX
-        self._ctx_model = self.model
+        self._ctx_model = model
         log.info(
             "Context size set to %d for %s (model %.1f GB, RAM %.1f GB)",
-            self.num_ctx, self.model, size / 1e9, ram / 1e9,
+            self.num_ctx, model, size / 1e9, ram / 1e9,
         )
 
-    def _footer(self, stats, usage: Usage) -> str:
+    def _footer(self, conv: Conversation, stats, usage: Usage) -> str:
+        total = self.store.get_lifetime_usage()
         return (
-            f"{self.model} · {stats.reply_tokens:,} reply · "
-            f"{usage.prompt_tokens + usage.reply_tokens:,} total used · "
+            f"{short(conv.name)} · {conv.model} · {stats.reply_tokens:,} reply · "
+            f"{total.prompt_tokens + total.reply_tokens:,} total used · "
             f"ctx {usage.last_context:,}/{self.num_ctx:,}"
         )
 
@@ -173,23 +257,22 @@ class ChatEngine:
             log.debug("Edit skipped: %s", e)
 
     async def _reply(self, msg: Message) -> None:
-        await self._update_ctx()
+        conv = self.store.active_conversation()
+        await self._update_ctx(conv.model)
         chat_id = msg.chat_id
-        history = self.store.get_active_messages(chat_id)
         messages = (
             [{"role": "system", "content": SYSTEM_PROMPT}]
-            + history
+            + self.store.get_active_messages(conv.id)
             + [{"role": "user", "content": msg.text}]
         )
-
         await self.channel.typing(chat_id)
+
         sent_id = None
         text = ""
         last_edit = 0.0
         stats = None
-
         try:
-            async for chunk in self.llm.stream_chat(self.model, messages, self.num_ctx):
+            async for chunk in self.llm.stream_chat(conv.model, messages, self.num_ctx):
                 text += chunk.text
                 if chunk.done:
                     stats = chunk
@@ -212,21 +295,21 @@ class ChatEngine:
             return
 
         # Save the exchange only after a successful reply.
-        self.store.add_message(chat_id, "user", msg.text)
-        self.store.add_message(chat_id, "assistant", text)
+        self.store.add_message(conv.id, "user", msg.text)
+        self.store.add_message(conv.id, "assistant", text)
 
         footer = ""
         if stats:
-            usage = self.store.get_usage(chat_id)
-            usage.prompt_tokens += stats.prompt_tokens
-            usage.reply_tokens += stats.reply_tokens
-            usage.replies += 1
-            usage.last_context = stats.prompt_tokens + stats.reply_tokens
-            self.store.save_usage(chat_id, usage)
-            footer = self._footer(stats, usage)
+            usage = self.store.record_usage(
+                conv.id,
+                stats.prompt_tokens,
+                stats.reply_tokens,
+                context=stats.prompt_tokens + stats.reply_tokens,
+            )
+            footer = self._footer(conv, stats, usage)
             log.info(
-                "Reply done: model=%s prompt_tokens=%d reply_tokens=%d",
-                self.model, stats.prompt_tokens, stats.reply_tokens,
+                "Reply done: conversation=%d model=%s prompt_tokens=%d reply_tokens=%d",
+                conv.id, conv.model, stats.prompt_tokens, stats.reply_tokens,
             )
 
         # The footer goes on the last part of the reply.

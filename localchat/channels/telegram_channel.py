@@ -1,10 +1,16 @@
 import html
 import logging
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, NetworkError
-from telegram.ext import Application, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from .base import Channel, Handler, Message
 
@@ -39,7 +45,25 @@ class TelegramChannel(Channel):
                 )
             )
 
+        async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            query = update.callback_query
+            try:
+                await query.answer()  # stops the button's loading spinner
+            except BadRequest:
+                pass  # tapped while the bot was busy, too old to answer
+            if not query.data or not query.message:
+                return
+            await handler(
+                Message(
+                    user_id=query.from_user.id,
+                    chat_id=query.message.chat.id,
+                    text="",
+                    button=query.data,
+                )
+            )
+
         self._app.add_handler(MessageHandler(filters.TEXT, on_update))
+        self._app.add_handler(CallbackQueryHandler(on_button))
         self._app.add_error_handler(self._on_error)
         log.info("Telegram channel started. Press Ctrl+C to stop.")
         self._app.run_polling()
@@ -56,6 +80,13 @@ class TelegramChannel(Channel):
             )
         else:
             sent = await self._app.bot.send_message(chat_id=chat_id, text=text)
+        return sent.message_id
+
+    async def send_choices(self, chat_id: int, text: str, choices: list[tuple[str, str]]) -> int:
+        keyboard = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(label, callback_data=data)] for label, data in choices]
+        )
+        sent = await self._app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
         return sent.message_id
 
     async def edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:

@@ -1,7 +1,66 @@
+"""SQLite storage: conversations, messages, summaries, usage and settings.
+
+One file (data/chat.db). Each conversation owns its messages, summary and
+per-chat usage. Deleting a conversation removes all of them through
+ON DELETE CASCADE. Lifetime totals live in their own row and are only
+wiped by forget_all().
+"""
+
+from __future__ import annotations
+
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
+
+PLACEHOLDER_NAME = "New chat"
+FALLBACK_TITLE_CHARS = 30
+SCHEMA_VERSION = 2
+ACTIVE_KEY = "active_conversation_id"
+
+_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS conversations (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        name        TEXT    NOT NULL DEFAULT 'New chat',
+        name_locked INTEGER NOT NULL DEFAULT 0,
+        created_at  REAL    NOT NULL,
+        updated_at  REAL    NOT NULL,
+        model       TEXT    NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS messages (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role            TEXT    NOT NULL,
+        content         TEXT    NOT NULL,
+        created_at      REAL    NOT NULL,
+        summarized      INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id)",
+    """CREATE TABLE IF NOT EXISTS summaries (
+        conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        text            TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS usage (
+        conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        prompt_tokens   INTEGER NOT NULL DEFAULT 0,
+        reply_tokens    INTEGER NOT NULL DEFAULT 0,
+        replies         INTEGER NOT NULL DEFAULT 0,
+        last_context    INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS lifetime_usage (
+        id            INTEGER PRIMARY KEY CHECK (id = 1),
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        reply_tokens  INTEGER NOT NULL DEFAULT 0,
+        replies       INTEGER NOT NULL DEFAULT 0
+    )""",
+    "INSERT OR IGNORE INTO lifetime_usage (id) VALUES (1)",
+    """CREATE TABLE IF NOT EXISTS settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+]
 
 
 @dataclass
@@ -9,112 +68,361 @@ class Usage:
     prompt_tokens: int = 0
     reply_tokens: int = 0
     replies: int = 0
-    last_context: int = 0  # tokens in the context after the latest reply
+    last_context: int = 0
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER NOT NULL,
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    created_at REAL NOT NULL,
-    summarized INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages (chat_id, id);
-CREATE TABLE IF NOT EXISTS summaries (
-    chat_id INTEGER PRIMARY KEY,
-    text TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS usage (
-    chat_id INTEGER PRIMARY KEY,
-    prompt_tokens INTEGER NOT NULL DEFAULT 0,
-    reply_tokens INTEGER NOT NULL DEFAULT 0,
-    replies INTEGER NOT NULL DEFAULT 0,
-    last_context INTEGER NOT NULL DEFAULT 0
-);
-"""
+@dataclass
+class Conversation:
+    id: int
+    name: str
+    name_locked: bool
+    created_at: float
+    updated_at: float
+    model: str
+
+
+def fallback_title(text: str) -> str:
+    """First ~30 characters of a message, used when no model title is available.
+    Returns "" for blank text."""
+    flat = " ".join(text.split())
+    return flat[:FALLBACK_TITLE_CHARS].rstrip()
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    for statement in _SCHEMA:
+        conn.execute(statement)
+
+
+def _to_conversation(row: sqlite3.Row) -> Conversation:
+    return Conversation(
+        id=row["id"],
+        name=row["name"],
+        name_locked=bool(row["name_locked"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        model=row["model"],
+    )
 
 
 class Storage:
-    """All saved data lives here. No Telegram or Ollama code."""
-
-    def __init__(self, path):
-        if str(path) != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(path)
-        self._db.executescript(SCHEMA)
-        self._db.commit()
-
-    # ---------- messages ----------
-
-    def add_message(self, chat_id: int, role: str, content: str) -> int:
-        with self._db:
-            cur = self._db.execute(
-                "INSERT INTO messages (chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (chat_id, role, content, time.time()),
-            )
-        return cur.lastrowid
-
-    def get_active_messages(self, chat_id: int) -> list[dict]:
-        """Messages not yet folded into the summary, oldest first."""
-        rows = self._db.execute(
-            "SELECT role, content FROM messages WHERE chat_id = ? AND summarized = 0 ORDER BY id",
-            (chat_id,),
-        ).fetchall()
-        return [{"role": role, "content": content} for role, content in rows]
-
-    # ---------- summary ----------
-
-    def get_summary(self, chat_id: int) -> str:
-        row = self._db.execute(
-            "SELECT text FROM summaries WHERE chat_id = ?", (chat_id,)
-        ).fetchone()
-        return row[0] if row else ""
-
-    def set_summary(self, chat_id: int, text: str) -> None:
-        with self._db:
-            self._db.execute(
-                "INSERT INTO summaries (chat_id, text) VALUES (?, ?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET text = excluded.text",
-                (chat_id, text),
-            )
-
-    # ---------- usage ----------
-
-    def get_usage(self, chat_id: int) -> Usage:
-        row = self._db.execute(
-            "SELECT prompt_tokens, reply_tokens, replies, last_context FROM usage WHERE chat_id = ?",
-            (chat_id,),
-        ).fetchone()
-        return Usage(*row) if row else Usage()
-
-    def save_usage(self, chat_id: int, usage: Usage) -> None:
-        with self._db:
-            self._db.execute(
-                "INSERT INTO usage (chat_id, prompt_tokens, reply_tokens, replies, last_context) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET "
-                "prompt_tokens = excluded.prompt_tokens, reply_tokens = excluded.reply_tokens, "
-                "replies = excluded.replies, last_context = excluded.last_context",
-                (chat_id, usage.prompt_tokens, usage.reply_tokens, usage.replies, usage.last_context),
-            )
-
-    # ---------- deleting ----------
-
-    def reset_chat(self, chat_id: int) -> None:
-        """/reset: delete history and summary, keep lifetime totals."""
-        with self._db:
-            self._db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-            self._db.execute("DELETE FROM summaries WHERE chat_id = ?", (chat_id,))
-            self._db.execute("UPDATE usage SET last_context = 0 WHERE chat_id = ?", (chat_id,))
-
-    def forget_chat(self, chat_id: int) -> None:
-        """/forget: delete everything, including lifetime totals."""
-        with self._db:
-            self._db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-            self._db.execute("DELETE FROM summaries WHERE chat_id = ?", (chat_id,))
-            self._db.execute("DELETE FROM usage WHERE chat_id = ?", (chat_id,))
+    def __init__(self, path: str | Path, default_model: str):
+        self.path = Path(path)
+        self.default_model = default_model
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: we control transactions ourselves (see _tx)
+        self._conn = sqlite3.connect(self.path, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._migrate()
+        self.active_conversation()  # guarantees there is always an active chat
 
     def close(self) -> None:
-        self._db.close()
+        self._conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    # ------------------------------------------------------------------
+    # Migration
+    # ------------------------------------------------------------------
+
+    def _migrate(self) -> None:
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= SCHEMA_VERSION:
+            return
+        if self._has_legacy_layout():
+            self._backup()
+            self._migrate_legacy()
+        else:
+            with self._tx() as c:
+                _create_schema(c)
+                c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _has_legacy_layout(self) -> bool:
+        columns = [row[1] for row in self._conn.execute("PRAGMA table_info(messages)")]
+        return "chat_id" in columns
+
+    def _backup(self) -> None:
+        backup_path = self.path.with_name(self.path.name + ".bak")
+        if backup_path.exists():
+            backup_path = self.path.with_name(f"{self.path.name}.bak-{int(time.time())}")
+        dest = sqlite3.connect(backup_path)
+        try:
+            self._conn.backup(dest)
+        finally:
+            dest.close()
+
+    def _migrate_legacy(self) -> None:
+        """Move the Step 7 single-chat tables into one conversation per old chat_id."""
+        now = time.time()
+        with self._tx() as c:
+            for table in ("messages", "summaries", "usage"):
+                c.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+            _create_schema(c)
+
+            chat_ids = [row[0] for row in c.execute(
+                "SELECT chat_id FROM messages_old "
+                "UNION SELECT chat_id FROM summaries_old "
+                "UNION SELECT chat_id FROM usage_old ORDER BY 1")]
+
+            for number, chat_id in enumerate(chat_ids, start=1):
+                first_user = c.execute(
+                    "SELECT content FROM messages_old "
+                    "WHERE chat_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+                    (chat_id,)).fetchone()
+                span = c.execute(
+                    "SELECT MIN(created_at), MAX(created_at) FROM messages_old WHERE chat_id = ?",
+                    (chat_id,)).fetchone()
+                name = (fallback_title(first_user[0]) if first_user else "") or f"Chat {number}"
+                cur = c.execute(
+                    "INSERT INTO conversations (name, name_locked, created_at, updated_at, model) "
+                    "VALUES (?, 0, ?, ?, ?)",
+                    (name, span[0] or now, span[1] or now, self.default_model))
+                conv_id = cur.lastrowid
+                c.execute(
+                    "INSERT INTO messages (id, conversation_id, role, content, created_at, summarized) "
+                    "SELECT id, ?, role, content, created_at, summarized "
+                    "FROM messages_old WHERE chat_id = ?",
+                    (conv_id, chat_id))
+                c.execute(
+                    "INSERT INTO summaries (conversation_id, text) "
+                    "SELECT ?, text FROM summaries_old WHERE chat_id = ?",
+                    (conv_id, chat_id))
+                c.execute(
+                    "INSERT INTO usage (conversation_id, prompt_tokens, reply_tokens, replies, last_context) "
+                    "SELECT ?, prompt_tokens, reply_tokens, replies, last_context "
+                    "FROM usage_old WHERE chat_id = ?",
+                    (conv_id, chat_id))
+
+            totals = c.execute(
+                "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(reply_tokens), 0), "
+                "COALESCE(SUM(replies), 0) FROM usage_old").fetchone()
+            c.execute(
+                "UPDATE lifetime_usage SET prompt_tokens = ?, reply_tokens = ?, replies = ? WHERE id = 1",
+                tuple(totals))
+
+            if chat_ids:
+                newest = c.execute(
+                    "SELECT id FROM conversations ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+                c.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    (ACTIVE_KEY, str(newest[0])))
+
+            for table in ("messages", "summaries", "usage"):
+                c.execute(f"DROP TABLE {table}_old")
+            c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    # ------------------------------------------------------------------
+    # Settings and conversations
+    # ------------------------------------------------------------------
+
+    def get_setting(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+    def _active_id(self) -> int | None:
+        value = self.get_setting(ACTIVE_KEY)
+        return int(value) if value is not None else None
+
+    def get_conversation(self, conversation_id: int) -> Conversation | None:
+        row = self._conn.execute(
+            "SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        return _to_conversation(row) if row else None
+
+    def list_conversations(self) -> list[Conversation]:
+        """Most recently used first."""
+        rows = self._conn.execute(
+            "SELECT * FROM conversations ORDER BY updated_at DESC, id DESC").fetchall()
+        return [_to_conversation(row) for row in rows]
+
+    def active_conversation(self) -> Conversation:
+        """The active chat. Falls back to the newest chat, or creates "New chat" if none exist."""
+        active_id = self._active_id()
+        if active_id is not None:
+            conv = self.get_conversation(active_id)
+            if conv is not None:
+                return conv
+        existing = self.list_conversations()
+        if existing:
+            self.set_active(existing[0].id)
+            return existing[0]
+        return self.create_conversation()
+
+    def create_conversation(
+        self,
+        name: str | None = None,
+        model: str | None = None,
+        activate: bool = True,
+    ) -> Conversation:
+        """A name given here is locked. Without one the chat is "New chat" and can be auto-named."""
+        now = time.time()
+        clean = (name or "").strip()
+        title = clean or PLACEHOLDER_NAME
+        locked = 1 if clean else 0
+        with self._tx():
+            cur = self._conn.execute(
+                "INSERT INTO conversations (name, name_locked, created_at, updated_at, model) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (title, locked, now, now, model or self.default_model))
+            new_id = cur.lastrowid
+            if activate:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    (ACTIVE_KEY, str(new_id)))
+        return self.get_conversation(new_id)
+
+    def set_active(self, conversation_id: int) -> Conversation:
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            raise LookupError(f"No conversation with id {conversation_id}")
+        self.set_setting(ACTIVE_KEY, str(conversation_id))
+        return conv
+
+    def rename_conversation(self, conversation_id: int, name: str) -> None:
+        """A manual rename locks the name so auto-naming never overwrites it."""
+        self._conn.execute(
+            "UPDATE conversations SET name = ?, name_locked = 1 WHERE id = ?",
+            (name.strip(), conversation_id))
+
+    def set_auto_name(self, conversation_id: int, name: str) -> bool:
+        """Set an automatic title, but only if the user hasn't named the chat.
+        Returns True if the name was written."""
+        cur = self._conn.execute(
+            "UPDATE conversations SET name = ? WHERE id = ? AND name_locked = 0",
+            (name.strip(), conversation_id))
+        return cur.rowcount > 0
+
+    def set_model(self, conversation_id: int, model: str) -> None:
+        self._conn.execute(
+            "UPDATE conversations SET model = ? WHERE id = ?", (model, conversation_id))
+
+    def delete_conversation(self, conversation_id: int) -> Conversation:
+        """Delete one chat and everything in it. Returns the chat that is active afterwards:
+        the most recently used one, or a fresh "New chat" if none are left."""
+        if self.get_conversation(conversation_id) is None:
+            raise LookupError(f"No conversation with id {conversation_id}")
+        with self._tx():
+            if self._active_id() == conversation_id:
+                self._conn.execute("DELETE FROM settings WHERE key = ?", (ACTIVE_KEY,))
+            self._conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+        return self.active_conversation()
+
+    def forget_all(self) -> Conversation:
+        """Delete every chat, summary and total. Leaves one empty "New chat"."""
+        with self._tx():
+            self._conn.execute("DELETE FROM conversations")
+            self._conn.execute("DELETE FROM settings WHERE key = ?", (ACTIVE_KEY,))
+            self._conn.execute(
+                "UPDATE lifetime_usage SET prompt_tokens = 0, reply_tokens = 0, replies = 0 WHERE id = 1")
+        return self.active_conversation()
+
+    # ------------------------------------------------------------------
+    # Messages and summaries (per conversation)
+    # ------------------------------------------------------------------
+
+    def add_message(self, conversation_id: int, role: str, content: str) -> None:
+        now = time.time()
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                (conversation_id, role, content, now))
+            self._conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
+
+    def message_count(self, conversation_id: int) -> int:
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+            (conversation_id,)).fetchone()[0]
+
+    def get_active_messages(self, conversation_id: int) -> list[dict]:
+        """Messages not yet folded into the summary, oldest first."""
+        rows = self._conn.execute(
+            "SELECT role, content FROM messages "
+            "WHERE conversation_id = ? AND summarized = 0 ORDER BY id",
+            (conversation_id,)).fetchall()
+        return [{"role": row["role"], "content": row["content"]} for row in rows]
+
+    def reset_conversation(self, conversation_id: int) -> None:
+        """Clear this chat's messages and summary. Keeps its name and usage totals."""
+        with self._tx():
+            self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            self._conn.execute("DELETE FROM summaries WHERE conversation_id = ?", (conversation_id,))
+            self._conn.execute(
+                "UPDATE usage SET last_context = 0 WHERE conversation_id = ?", (conversation_id,))
+
+    def get_summary(self, conversation_id: int) -> str | None:
+        row = self._conn.execute(
+            "SELECT text FROM summaries WHERE conversation_id = ?", (conversation_id,)).fetchone()
+        return row["text"] if row else None
+
+    def set_summary(self, conversation_id: int, text: str) -> None:
+        self._conn.execute(
+            "INSERT INTO summaries (conversation_id, text) VALUES (?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET text = excluded.text",
+            (conversation_id, text))
+
+    # ------------------------------------------------------------------
+    # Usage (informational only, no limits)
+    # ------------------------------------------------------------------
+
+    def get_usage(self, conversation_id: int) -> Usage:
+        row = self._conn.execute(
+            "SELECT prompt_tokens, reply_tokens, replies, last_context FROM usage "
+            "WHERE conversation_id = ?", (conversation_id,)).fetchone()
+        if row is None:
+            return Usage()
+        return Usage(row["prompt_tokens"], row["reply_tokens"], row["replies"], row["last_context"])
+
+    def save_usage(self, conversation_id: int, usage: Usage) -> None:
+        self._conn.execute(
+            "INSERT INTO usage (conversation_id, prompt_tokens, reply_tokens, replies, last_context) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(conversation_id) DO UPDATE SET "
+            "prompt_tokens = excluded.prompt_tokens, reply_tokens = excluded.reply_tokens, "
+            "replies = excluded.replies, last_context = excluded.last_context",
+            (conversation_id, usage.prompt_tokens, usage.reply_tokens, usage.replies, usage.last_context))
+
+    def record_usage(
+        self,
+        conversation_id: int,
+        prompt_tokens: int,
+        reply_tokens: int,
+        context: int | None = None,
+        is_reply: bool = True,
+    ) -> Usage:
+        """Add one generation to this chat's totals and to the lifetime totals.
+        Title generations pass is_reply=False (tokens count, reply count does not)
+        and leave context=None (context used does not change)."""
+        reply_inc = 1 if is_reply else 0
+        with self._tx():
+            current = self.get_usage(conversation_id)
+            new = Usage(
+                prompt_tokens=current.prompt_tokens + prompt_tokens,
+                reply_tokens=current.reply_tokens + reply_tokens,
+                replies=current.replies + reply_inc,
+                last_context=current.last_context if context is None else context,
+            )
+            self.save_usage(conversation_id, new)
+            self._conn.execute(
+                "UPDATE lifetime_usage SET prompt_tokens = prompt_tokens + ?, "
+                "reply_tokens = reply_tokens + ?, replies = replies + ? WHERE id = 1",
+                (prompt_tokens, reply_tokens, reply_inc))
+        return new
+
+    def get_lifetime_usage(self) -> Usage:
+        row = self._conn.execute(
+            "SELECT prompt_tokens, reply_tokens, replies FROM lifetime_usage WHERE id = 1").fetchone()
+        return Usage(row["prompt_tokens"], row["reply_tokens"], row["replies"], 0)

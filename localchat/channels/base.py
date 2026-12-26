@@ -5,7 +5,7 @@ from typing import Awaitable, Callable
 
 @dataclass(frozen=True)
 class Message:
-    """A message from a user, in a channel-independent form."""
+    """A message or button press from a user, in a channel-independent form."""
 
     user_id: int
     chat_id: int
@@ -13,6 +13,7 @@ class Message:
     is_command: bool = False
     command: str = ""
     args: str = ""
+    button: str = ""  # data of a tapped button, e.g. "switch:3"
 
 
 Handler = Callable[[Message], Awaitable[None]]
@@ -28,6 +29,10 @@ class Channel(ABC):
     @abstractmethod
     async def send(self, chat_id: int, text: str, footer: str = "") -> int:
         """Send a message and return its id. The footer is shown in small italics."""
+
+    @abstractmethod
+    async def send_choices(self, chat_id: int, text: str, choices: list[tuple[str, str]]) -> int:
+        """Send a message with one button per (label, data) pair."""
 
     @abstractmethod
     async def edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:

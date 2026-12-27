@@ -1,14 +1,16 @@
 import asyncio
 import logging
 import time
+from pathlib import Path
 
-from . import hub, pulling
+from . import hub, passkeys, pulling
 from .channels.base import Channel, Message
 from .config import Config
 from .confirmations import TIMEOUT_SECONDS, Confirmations, Pending
 from .context import FALLBACK_CTX, GB, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
+from .owner import Owner, OwnerInfo
 from .storage import Conversation, Storage, Usage
 from .summary import Summarizer
 from .titles import TitleNamer
@@ -20,6 +22,7 @@ EDIT_INTERVAL = 1.5  # seconds between edits while streaming
 TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
 CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
 EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
+PRIVATE_TEXT = "This bot is private. Send /start followed by your passkey."
 HELP_TEXT = (
     "Chats:\n"
     "/new [name] - start a new chat\n"
@@ -47,11 +50,18 @@ def short(name: str, limit: int = 30) -> str:
 
 
 class ChatEngine:
-    def __init__(self, channel: Channel, llm: OllamaLLM, config: Config, store: Storage):
+    def __init__(
+        self,
+        channel: Channel,
+        llm: OllamaLLM,
+        config: Config,
+        store: Storage,
+        owner: Owner | None = None,
+        public_key=None,
+    ):
         self.channel = channel
         self.llm = llm
         self.store = store
-        self.owner_id = config.owner_id
         self.num_ctx_override = config.num_ctx_override
         self.num_ctx = config.num_ctx_override or FALLBACK_CTX
         self._ctx_model = None  # model the context size was last computed for
@@ -62,10 +72,22 @@ class ChatEngine:
         self.titles = TitleNamer(llm, store)
         self.summarizer = Summarizer(llm, store)
 
+        # Owner lock state. public_key is None in normal use (loaded when needed).
+        self.owner = owner or Owner()
+        self._owner_info: OwnerInfo | None = self.owner.load()
+        self._public_key = public_key
+
     async def handle(self, msg: Message) -> None:
         # Owner lock: this must stay first, before any processing.
-        if self.owner_id is None or msg.user_id != self.owner_id:
-            log.warning("Ignored a message from user id %d (not OWNER_ID)", msg.user_id)
+        if self._owner_info is None:
+            # No owner yet: the only thing allowed is /start with a valid passkey.
+            if msg.is_command and msg.command == "start":
+                await self._claim(msg)
+            else:
+                log.warning("Ignored a message from user id %d (no owner yet)", msg.user_id)
+            return
+        if msg.user_id != self._owner_info.user_id:
+            log.warning("Ignored a message from user id %d (not the owner)", msg.user_id)
             return
 
         # The chat is decided once here, then passed on explicitly.
@@ -82,6 +104,30 @@ class ChatEngine:
         """Which chat this message belongs to. Flat mode: the active chat.
         Topic mode (Step 4b) will look up the message's thread here instead."""
         return self.store.active_conversation()
+
+    # ---------- owner claim (passkeys) ----------
+
+    async def _claim(self, msg: Message) -> None:
+        passkey = msg.args.strip()
+        if not passkey:
+            await self.channel.send(msg.chat_id, PRIVATE_TEXT)
+            return
+
+        public_key = self._public_key or passkeys.load_public_key()
+        try:
+            label = passkeys.verify_passkey(passkey, public_key)
+        except passkeys.PasskeyError as e:
+            # Never log the passkey itself, only who tried.
+            log.warning("Rejected a passkey from user id %d", msg.user_id)
+            await self.channel.send(msg.chat_id, f"⚠️ {e} Check it and send /start <passkey> again.")
+            return
+
+        self._owner_info = OwnerInfo(user_id=msg.user_id, label=label)
+        self.owner.save(self._owner_info)
+        log.info("Owner claimed by %s (user id %d)", label, msg.user_id)
+        await self.channel.send(
+            msg.chat_id, f"Welcome, {label}! You now own this bot.\n\n{HELP_TEXT}"
+        )
 
     # ---------- commands and buttons ----------
 

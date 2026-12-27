@@ -354,6 +354,27 @@ class Storage:
             "WHERE conversation_id = ? AND summarized = 0 ORDER BY id",
             (conversation_id,)).fetchall()
         return [{"role": row["role"], "content": row["content"]} for row in rows]
+    
+    def get_active_rows(self, conversation_id: int) -> list[dict]:
+        """Like get_active_messages, but with each message's id (needed for folding)."""
+        rows = self._conn.execute(
+            "SELECT id, role, content FROM messages "
+            "WHERE conversation_id = ? AND summarized = 0 ORDER BY id",
+            (conversation_id,)).fetchall()
+        return [{"id": row["id"], "role": row["role"], "content": row["content"]} for row in rows]
+
+    def fold_messages(self, conversation_id: int, last_message_id: int, summary: str) -> None:
+        """Save a new summary and mark messages up to last_message_id as folded.
+        Folded messages stay in the database; they are only left out of the prompt."""
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO summaries (conversation_id, text) VALUES (?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET text = excluded.text",
+                (conversation_id, summary))
+            self._conn.execute(
+                "UPDATE messages SET summarized = 1 WHERE conversation_id = ? AND id <= ?",
+                (conversation_id, last_message_id))
+    
 
     def reset_conversation(self, conversation_id: int) -> None:
         """Clear this chat's messages and summary. Keeps its name and usage totals."""

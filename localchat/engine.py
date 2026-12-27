@@ -8,6 +8,7 @@ from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
 from .storage import Conversation, Storage, Usage
+from .summary import Summarizer
 from .titles import TitleNamer
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class ChatEngine:
         self._shown_ids: list[int] = []  # order of the last /chats list
         self._confirmations = Confirmations()
         self.titles = TitleNamer(llm, store)
+        self.summarizer = Summarizer(llm, store)
 
     async def handle(self, msg: Message) -> None:
         # Owner lock: this must stay first, before any processing.
@@ -183,7 +185,7 @@ class ChatEngine:
 
     async def _cmd_reset(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()
-        self.store.reset_conversation(conv.id)
+        self.store.reset_conversation(conv.id)  # also clears the summary
         await self.channel.send(msg.chat_id, f"Done. \"{conv.name}\" is now empty.")
 
     # ---------- delete ----------
@@ -329,11 +331,22 @@ class ChatEngine:
         await self.titles.stop()  # your message always wins over a title
         await self._update_ctx(conv.model)
         chat_id = msg.chat_id
-        messages = (
-            [{"role": "system", "content": SYSTEM_PROMPT}]
-            + self.store.get_active_messages(conv.id)
-            + [{"role": "user", "content": msg.text}]
-        )
+
+        # Fold old messages into the summary first, if the chat is nearly full.
+        await self.channel.typing(chat_id)
+        warning = await self.summarizer.fold_if_full(conv, self.num_ctx, SYSTEM_PROMPT, msg.text)
+        if warning:
+            await self.channel.send(chat_id, f"⚠️ {warning}")
+
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        summary = self.store.get_summary(conv.id)
+        if summary:
+            messages.append({
+                "role": "system",
+                "content": f"Summary of the earlier part of this chat:\n{summary}",
+            })
+        messages += self.store.get_active_messages(conv.id)
+        messages.append({"role": "user", "content": msg.text})
         await self.channel.typing(chat_id)
 
         sent_id = None

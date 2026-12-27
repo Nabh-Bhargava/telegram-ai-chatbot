@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import time
 
+from . import hub, pulling
 from .channels.base import Channel, Message
 from .config import Config
 from .confirmations import TIMEOUT_SECONDS, Confirmations, Pending
-from .context import FALLBACK_CTX, choose_num_ctx, get_total_ram
+from .context import FALLBACK_CTX, GB, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
 from .llm import LLMError, OllamaLLM
 from .storage import Conversation, Storage, Usage
@@ -18,7 +20,6 @@ EDIT_INTERVAL = 1.5  # seconds between edits while streaming
 TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
 CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
 EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
-
 HELP_TEXT = (
     "Chats:\n"
     "/new [name] - start a new chat\n"
@@ -29,9 +30,12 @@ HELP_TEXT = (
     "/reset - empty this chat (totals are kept)\n"
     "/forget - delete this chat\n"
     "/forget all - delete all chats and totals\n\n"
-    "Other:\n"
+    "Models:\n"
+    "/search <words> - find models on Hugging Face\n"
+    "/pull <owner/model> - download a model (size checked first)\n"
     "/models - list installed models\n"
-    "/use <model> - change this chat's model\n"
+    "/use <model> - change this chat's model\n\n"
+    "Other:\n"
     "/usage - show token usage\n"
     "/help - show this message\n\n"
     "Anything else you type is sent to the AI."
@@ -53,6 +57,8 @@ class ChatEngine:
         self._ctx_model = None  # model the context size was last computed for
         self._shown_ids: list[int] = []  # order of the last /chats list
         self._confirmations = Confirmations()
+        self._pulling = False  # True while a model download is running
+        self._pull_task = None
         self.titles = TitleNamer(llm, store)
         self.summarizer = Summarizer(llm, store)
 
@@ -61,8 +67,10 @@ class ChatEngine:
         if self.owner_id is None or msg.user_id != self.owner_id:
             log.warning("Ignored a message from user id %d (not OWNER_ID)", msg.user_id)
             return
+
         # The chat is decided once here, then passed on explicitly.
         conv = self._current_conversation(msg)
+
         if msg.button:
             await self._button(msg, conv)
         elif msg.is_command:
@@ -90,6 +98,8 @@ class ChatEngine:
             "usage": self._cmd_usage,
             "models": self._cmd_models,
             "use": self._cmd_use,
+            "search": self._cmd_search,
+            "pull": self._cmd_pull,
         }
         handler = handlers.get(msg.command)
         if handler is None:
@@ -106,6 +116,7 @@ class ChatEngine:
         action, _, value = msg.button.partition(":")
         if not value.isdecimal():
             return
+
         if action == "switch":
             target = self.store.get_conversation(int(value))
             if target is None:
@@ -192,6 +203,7 @@ class ChatEngine:
 
     async def _cmd_forget(self, msg: Message, conv: Conversation) -> None:
         words = msg.args.lower().split()
+
         if words in (["confirm"], ["all", "confirm"]):
             pending = self._confirmations.take(
                 msg.chat_id, time.monotonic(), is_all=words[0] == "all"
@@ -228,10 +240,12 @@ class ChatEngine:
             self._shown_ids = []
             await self.channel.send(chat_id, "Everything has been deleted.")
             return
+
         conv = self.store.get_conversation(pending.conversation_id)
         if conv is None:
             await self.channel.send(chat_id, "⚠️ That chat no longer exists.")
             return
+
         now_active = self.store.delete_conversation(conv.id)
         await self.channel.send(
             chat_id, f"Deleted \"{conv.name}\". You are now in \"{now_active.name}\"."
@@ -278,6 +292,7 @@ class ChatEngine:
         if not name:
             await self.channel.send(msg.chat_id, f"Current model: {conv.model}\nUsage: /use <model>")
             return
+
         installed = {m["name"] for m in await self.llm.list_models()}
         if name not in installed and f"{name}:latest" in installed:
             name = f"{name}:latest"
@@ -287,9 +302,89 @@ class ChatEngine:
                 f"⚠️ '{name}' is not installed. Send /models to see what you have.",
             )
             return
+
         self.store.set_model(conv.id, name)
         log.info("Model for conversation %d set to %s", conv.id, name)
         await self.channel.send(msg.chat_id, f"This chat now uses {name}.")
+
+    # ---------- Hugging Face: search and pull ----------
+
+    async def _cmd_search(self, msg: Message, conv: Conversation) -> None:
+        query = " ".join(msg.args.split())
+        if not query:
+            raise ConversationError("Use /search <words>, for example: /search llama 3.2 3b")
+        try:
+            # the lookup is a blocking network call, so run it in a worker thread
+            results = await asyncio.to_thread(hub.search_models, query)
+        except hub.HubError as e:
+            await self.channel.send(msg.chat_id, f"⚠️ {e}")
+            return
+        await self.channel.send(msg.chat_id, hub.format_results(results))
+
+    async def _cmd_pull(self, msg: Message, conv: Conversation) -> None:
+        target = msg.args.strip()
+        if not target:
+            raise ConversationError(
+                "Use /pull owner/model-name, for example: /pull bartowski/Llama-3.2-3B-Instruct-GGUF"
+            )
+        if self._pulling:
+            await self.channel.send(
+                msg.chat_id, "A download is already running. Wait for it to finish, then try again."
+            )
+            return
+
+        self._pulling = True
+        try:
+            plan = await asyncio.to_thread(pulling.plan_download, target, get_total_ram())
+            progress_id = await self.channel.send(
+                msg.chat_id,
+                f"Downloading {plan.repo_id} ({plan.size_bytes / GB:.1f} GB).\nProgress: 0%",
+            )
+        except pulling.PullError as e:
+            self._pulling = False
+            await self.channel.send(msg.chat_id, f"⚠️ {e}")
+            return
+        except BaseException:
+            self._pulling = False
+            raise
+
+        # The download continues in the background; chats keep working meanwhile.
+        self._pull_task = asyncio.create_task(self._run_pull(msg.chat_id, plan, progress_id))
+
+    async def _run_pull(self, chat_id: int, plan: pulling.Plan, progress_id: int) -> None:
+        loop = asyncio.get_running_loop()
+
+        def on_progress(percent: int) -> None:
+            # Called from the download thread, so hand the edit back to the event loop.
+            asyncio.run_coroutine_threadsafe(
+                self._safe_edit(
+                    chat_id,
+                    progress_id,
+                    f"Downloading {plan.repo_id} ({plan.size_bytes / GB:.1f} GB).\n"
+                    f"Progress: {percent}%",
+                ),
+                loop,
+            )
+
+        try:
+            await asyncio.to_thread(pulling.pull_model, plan.ollama_name, on_progress)
+        except pulling.PullError as e:
+            await self.channel.send(chat_id, f"⚠️ {e}")
+        except Exception:
+            log.exception("Download failed for %s", plan.ollama_name)
+            await self.channel.send(
+                chat_id, "⚠️ The download failed. The error was saved to the log file."
+            )
+        else:
+            log.info("Downloaded model %s", plan.ollama_name)
+            await self._safe_edit(chat_id, progress_id, f"Downloaded {plan.repo_id}.")
+            await self.channel.send(
+                chat_id,
+                f"Ready. Send /models to see it, then /use {plan.ollama_name} "
+                "to switch this chat to it.",
+            )
+        finally:
+            self._pulling = False
 
     # ---------- chat ----------
 
@@ -347,8 +442,8 @@ class ChatEngine:
             })
         messages += self.store.get_active_messages(conv.id)
         messages.append({"role": "user", "content": msg.text})
-        await self.channel.typing(chat_id)
 
+        await self.channel.typing(chat_id)
         sent_id = None
         text = ""
         last_edit = 0.0

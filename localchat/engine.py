@@ -59,16 +59,23 @@ class ChatEngine:
         if self.owner_id is None or msg.user_id != self.owner_id:
             log.warning("Ignored a message from user id %d (not OWNER_ID)", msg.user_id)
             return
+        # The chat is decided once here, then passed on explicitly.
+        conv = self._current_conversation(msg)
         if msg.button:
-            await self._button(msg)
+            await self._button(msg, conv)
         elif msg.is_command:
-            await self._command(msg)
+            await self._command(msg, conv)
         else:
-            await self._reply(msg)
+            await self._reply(msg, conv)
+
+    def _current_conversation(self, msg: Message) -> Conversation:
+        """Which chat this message belongs to. Flat mode: the active chat.
+        Topic mode (Step 4b) will look up the message's thread here instead."""
+        return self.store.active_conversation()
 
     # ---------- commands and buttons ----------
 
-    async def _command(self, msg: Message) -> None:
+    async def _command(self, msg: Message, conv: Conversation) -> None:
         handlers = {
             "start": self._cmd_start,
             "help": self._cmd_help,
@@ -89,22 +96,22 @@ class ChatEngine:
             )
             return
         try:
-            await handler(msg)
+            await handler(msg, conv)
         except (ConversationError, LLMError) as e:
             await self.channel.send(msg.chat_id, f"⚠️ {e}")
 
-    async def _button(self, msg: Message) -> None:
+    async def _button(self, msg: Message, conv: Conversation) -> None:
         action, _, value = msg.button.partition(":")
         if not value.isdecimal():
             return
         if action == "switch":
-            conv = self.store.get_conversation(int(value))
-            if conv is None:
+            target = self.store.get_conversation(int(value))
+            if target is None:
                 await self.channel.send(msg.chat_id, "⚠️ That chat no longer exists. See /chats.")
                 return
-            await self._switch_to(msg.chat_id, conv)
+            await self._switch_to(msg.chat_id, target)
         elif action == "page":
-            await self._show_chats(msg.chat_id, int(value))
+            await self._show_chats(msg.chat_id, conv.id, int(value))
         elif action in ("confirm", "cancel"):
             pending = self._confirmations.take(msg.chat_id, time.monotonic(), token=int(value))
             if pending is None:
@@ -114,22 +121,20 @@ class ChatEngine:
             else:
                 await self._delete(msg.chat_id, pending)
 
-    async def _cmd_start(self, msg: Message) -> None:
-        conv = self.store.active_conversation()
+    async def _cmd_start(self, msg: Message, conv: Conversation) -> None:
         await self.channel.send(
             msg.chat_id,
             f"Hi! I'm a chatbot running on your own laptop.\n"
             f"Current chat: {conv.name}\nModel: {conv.model}\n\n{HELP_TEXT}",
         )
 
-    async def _cmd_help(self, msg: Message) -> None:
+    async def _cmd_help(self, msg: Message, conv: Conversation) -> None:
         await self.channel.send(msg.chat_id, HELP_TEXT)
 
-    async def _cmd_new(self, msg: Message) -> None:
-        current = self.store.active_conversation()
+    async def _cmd_new(self, msg: Message, conv: Conversation) -> None:
         name = " ".join(msg.args.split())
-        conv = self.store.create_conversation(name=name or None, model=current.model)
-        await self.channel.send(msg.chat_id, f"Started a new chat: {conv.name}")
+        new = self.store.create_conversation(name=name or None, model=conv.model)
+        await self.channel.send(msg.chat_id, f"Started a new chat: {new.name}")
 
     def _listed(self) -> list[Conversation]:
         """Chats in the order last shown, so numbers stay the same."""
@@ -138,11 +143,10 @@ class ChatEngine:
         shown = [by_id.pop(i) for i in self._shown_ids if i in by_id]
         return shown + list(by_id.values())
 
-    async def _show_chats(self, chat_id: int, start: int = 0) -> None:
+    async def _show_chats(self, chat_id: int, active_id: int, start: int = 0) -> None:
         if start == 0:
             self._shown_ids = [c.id for c in self.store.list_conversations()]
         convs = self._listed()
-        active_id = self.store.active_conversation().id
         now = time.time()
         end = start + CHATS_PER_PAGE
         choices = [
@@ -153,39 +157,38 @@ class ChatEngine:
             choices.append(("Older chats ▸", f"page:{end}"))
         await self.channel.send_choices(chat_id, "Your chats (tap to switch):", choices)
 
-    async def _cmd_chats(self, msg: Message) -> None:
-        await self._show_chats(msg.chat_id)
+    async def _cmd_chats(self, msg: Message, conv: Conversation) -> None:
+        await self._show_chats(msg.chat_id, conv.id)
 
     async def _switch_to(self, chat_id: int, conv: Conversation) -> None:
         self.store.set_active(conv.id)
         count = self.store.message_count(conv.id)
         await self.channel.send(chat_id, f"Switched to: {conv.name}\n{count} messages · {conv.model}")
 
-    async def _cmd_switch(self, msg: Message) -> None:
-        conv = find_conversation(msg.args, self._listed())
-        await self._switch_to(msg.chat_id, conv)
+    async def _cmd_switch(self, msg: Message, conv: Conversation) -> None:
+        target = find_conversation(msg.args, self._listed())
+        await self._switch_to(msg.chat_id, target)
 
-    async def _cmd_rename(self, msg: Message) -> None:
+    async def _cmd_rename(self, msg: Message, conv: Conversation) -> None:
         number, name = parse_rename(msg.args)
         if number is None:
-            conv = self.store.active_conversation()
+            target = conv
         else:
             convs = self._listed()
             if number > len(convs):
                 raise ConversationError(f"There's no chat number {number}. See /chats.")
-            conv = convs[number - 1]
-        self.store.rename_conversation(conv.id, name)
-        await self.channel.send(msg.chat_id, f"Renamed \"{conv.name}\" to \"{name}\".")
+            target = convs[number - 1]
+        self.store.rename_conversation(target.id, name)
+        await self.channel.send(msg.chat_id, f"Renamed \"{target.name}\" to \"{name}\".")
 
-    async def _cmd_reset(self, msg: Message) -> None:
+    async def _cmd_reset(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()
-        conv = self.store.active_conversation()
         self.store.reset_conversation(conv.id)
         await self.channel.send(msg.chat_id, f"Done. \"{conv.name}\" is now empty.")
 
     # ---------- delete ----------
 
-    async def _cmd_forget(self, msg: Message) -> None:
+    async def _cmd_forget(self, msg: Message, conv: Conversation) -> None:
         words = msg.args.lower().split()
         if words in (["confirm"], ["all", "confirm"]):
             pending = self._confirmations.take(
@@ -198,7 +201,6 @@ class ChatEngine:
             return
 
         if not words:
-            conv = self.store.active_conversation()
             target = conv.id
             warning = f"Permanently delete the chat \"{conv.name}\" and its messages?"
         elif words == ["all"]:
@@ -235,8 +237,7 @@ class ChatEngine:
 
     # ---------- info and models ----------
 
-    async def _cmd_usage(self, msg: Message) -> None:
-        conv = self.store.active_conversation()
+    async def _cmd_usage(self, msg: Message, conv: Conversation) -> None:
         await self._update_ctx(conv.model)
         u = self.store.get_usage(conv.id)
         total = self.store.get_lifetime_usage()
@@ -255,24 +256,22 @@ class ChatEngine:
             "There is no limit. This is just for information.",
         )
 
-    async def _cmd_models(self, msg: Message) -> None:
+    async def _cmd_models(self, msg: Message, conv: Conversation) -> None:
         models = await self.llm.list_models()
         if not models:
             await self.channel.send(
                 msg.chat_id, "No models installed yet. On your laptop run: ollama pull llama3.2:3b"
             )
             return
-        current = self.store.active_conversation().model
         lines = []
         for m in models:
-            mark = "▶ " if m["name"] == current else "   "
+            mark = "▶ " if m["name"] == conv.model else "   "
             lines.append(f"{mark}{m['name']} ({m['size'] / 1e9:.1f} GB)")
         await self.channel.send(
             msg.chat_id, "Installed models:\n" + "\n".join(lines) + "\n\nSwitch with /use <name>"
         )
 
-    async def _cmd_use(self, msg: Message) -> None:
-        conv = self.store.active_conversation()
+    async def _cmd_use(self, msg: Message, conv: Conversation) -> None:
         name = msg.args.strip()
         if not name:
             await self.channel.send(msg.chat_id, f"Current model: {conv.model}\nUsage: /use <model>")
@@ -326,9 +325,8 @@ class ChatEngine:
         except Exception as e:  # a failed mid-stream edit is not worth crashing for
             log.debug("Edit skipped: %s", e)
 
-    async def _reply(self, msg: Message) -> None:
+    async def _reply(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()  # your message always wins over a title
-        conv = self.store.active_conversation()
         await self._update_ctx(conv.model)
         chat_id = msg.chat_id
         messages = (

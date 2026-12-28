@@ -1,10 +1,11 @@
-"""SQLite storage: conversations, messages, summaries, usage, settings and vectors.
-One file (data/chat.db). Each conversation owns its messages, summary, per-chat usage
-and message vectors. Deleting a conversation removes all of them through
-ON DELETE CASCADE. Lifetime totals live in their own row and are only
-wiped by forget_all().
+"""SQLite storage: conversations, messages, summaries, usage, settings, vectors and topics.
+One file (data/chat.db). Each conversation owns its messages, summary, per-chat usage,
+message vectors and (in topic mode) its Telegram topic link. Deleting a conversation
+removes all of them through ON DELETE CASCADE. Lifetime totals live in their own row
+and are only wiped by forget_all().
 """
 from __future__ import annotations
+
 
 import sqlite3
 import time
@@ -14,10 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+
 PLACEHOLDER_NAME = "New chat"
 FALLBACK_TITLE_CHARS = 30
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 ACTIVE_KEY = "active_conversation_id"
+
 
 _SCHEMA = [
     """CREATE TABLE IF NOT EXISTS conversations (
@@ -65,6 +68,15 @@ _SCHEMA = [
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     )""",
+    # Step 4b: one Telegram topic per conversation, and each topic belongs to one chat.
+    """CREATE TABLE IF NOT EXISTS conversation_topics (
+        conversation_id   INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        chat_id           INTEGER NOT NULL,
+        message_thread_id INTEGER NOT NULL,
+        stale             INTEGER NOT NULL DEFAULT 0,
+        fail_count        INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (chat_id, message_thread_id)
+    )""",
 ]
 
 
@@ -84,6 +96,15 @@ class Conversation:
     created_at: float
     updated_at: float
     model: str
+
+
+@dataclass
+class TopicLink:
+    conversation_id: int
+    chat_id: int
+    message_thread_id: int
+    stale: bool
+    fail_count: int
 
 
 def fallback_title(text: str) -> str:
@@ -106,6 +127,16 @@ def _to_conversation(row: sqlite3.Row) -> Conversation:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         model=row["model"],
+    )
+
+
+def _to_topic(row: sqlite3.Row) -> TopicLink:
+    return TopicLink(
+        conversation_id=row["conversation_id"],
+        chat_id=row["chat_id"],
+        message_thread_id=row["message_thread_id"],
+        stale=bool(row["stale"]),
+        fail_count=row["fail_count"],
     )
 
 
@@ -144,15 +175,21 @@ class Storage:
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if version >= SCHEMA_VERSION:
             return
+        if self._has_messages_table():
+            self._backup()  # keep a copy of existing data before any upgrade
         if self._has_legacy_layout():
-            self._backup()
             self._migrate_legacy()
         else:
-            # Covers new databases and version 2 databases. Every statement uses
+            # Covers new databases and older schema versions. Every statement uses
             # IF NOT EXISTS, so existing tables and messages are left alone.
             with self._tx() as c:
                 _create_schema(c)
                 c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _has_messages_table(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").fetchone()
+        return row is not None
 
     def _has_legacy_layout(self) -> bool:
         columns = [row[1] for row in self._conn.execute("PRAGMA table_info(messages)")]
@@ -323,13 +360,49 @@ class Storage:
         return self.active_conversation()
 
     def forget_all(self) -> Conversation:
-        """Delete every chat, summary, vector and total. Leaves one empty "New chat"."""
+        """Delete every chat, summary, vector, topic link and total. Leaves one empty "New chat"."""
         with self._tx():
             self._conn.execute("DELETE FROM conversations")
             self._conn.execute("DELETE FROM settings WHERE key = ?", (ACTIVE_KEY,))
             self._conn.execute(
                 "UPDATE lifetime_usage SET prompt_tokens = 0, reply_tokens = 0, replies = 0 WHERE id = 1")
         return self.active_conversation()
+
+    # ------------------------------------------------------------------
+    # Topic links (Step 4b): which Telegram topic belongs to which chat
+    # ------------------------------------------------------------------
+
+    def link_topic(self, conversation_id: int, chat_id: int, message_thread_id: int) -> None:
+        """Connect a conversation to a Telegram topic. Raises sqlite3.IntegrityError if the
+        topic already belongs to a conversation, or this conversation already has a topic."""
+        self._conn.execute(
+            "INSERT INTO conversation_topics (conversation_id, chat_id, message_thread_id) "
+            "VALUES (?, ?, ?)",
+            (conversation_id, chat_id, message_thread_id))
+
+    def get_topic(self, conversation_id: int) -> TopicLink | None:
+        row = self._conn.execute(
+            "SELECT * FROM conversation_topics WHERE conversation_id = ?",
+            (conversation_id,)).fetchone()
+        return _to_topic(row) if row else None
+
+    def find_topic_conversation(self, chat_id: int, message_thread_id: int) -> int | None:
+        row = self._conn.execute(
+            "SELECT conversation_id FROM conversation_topics "
+            "WHERE chat_id = ? AND message_thread_id = ?",
+            (chat_id, message_thread_id)).fetchone()
+        return row["conversation_id"] if row else None
+
+    def list_topics(self) -> list[TopicLink]:
+        rows = self._conn.execute(
+            "SELECT * FROM conversation_topics ORDER BY conversation_id").fetchall()
+        return [_to_topic(row) for row in rows]
+
+    def set_topic_state(self, conversation_id: int, stale: bool, fail_count: int) -> None:
+        """Used by stale-topic handling (Step 4b-7)."""
+        self._conn.execute(
+            "UPDATE conversation_topics SET stale = ?, fail_count = ? WHERE conversation_id = ?",
+            (1 if stale else 0, fail_count, conversation_id))
 
     # ------------------------------------------------------------------
     # Messages and summaries (per conversation)
@@ -378,7 +451,7 @@ class Storage:
                 (conversation_id, last_message_id))
 
     def reset_conversation(self, conversation_id: int) -> None:
-        """Clear this chat's messages, vectors and summary. Keeps its name and usage totals."""
+        """Clear this chat's messages, vectors and summary. Keeps its name, topic and usage totals."""
         with self._tx():
             self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
             self._conn.execute("DELETE FROM summaries WHERE conversation_id = ?", (conversation_id,))

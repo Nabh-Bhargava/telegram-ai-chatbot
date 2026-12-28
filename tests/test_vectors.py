@@ -88,7 +88,7 @@ def test_version_2_database_is_upgraded_and_keeps_messages(tmp_path):
 
     upgraded = Storage(path, "llama3.2:3b")
     version = upgraded._conn.execute("PRAGMA user_version").fetchone()[0]
-    assert version == 3
+    assert version == 4
     assert upgraded.get_active_messages(conv.id)[0]["content"] == "remember this"
 
     message_id = upgraded.get_active_rows(conv.id)[0]["id"]

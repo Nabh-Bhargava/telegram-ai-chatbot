@@ -1,21 +1,27 @@
 import asyncio
 import logging
+import threading
 import time
 from pathlib import Path
 
-from . import hub, passkeys, pulling
+
+from . import hub, passkeys, pulling, recall
 from .channels.base import Channel, Message
 from .config import Config
 from .confirmations import TIMEOUT_SECONDS, Confirmations, Pending
 from .context import FALLBACK_CTX, GB, choose_num_ctx, get_total_ram
 from .conversations import ConversationError, chat_label, find_conversation, parse_rename
+from .embeddings import EMBED_MODEL, embed
 from .llm import LLMError, OllamaLLM
 from .owner import Owner, OwnerInfo
 from .storage import Conversation, Storage, Usage
 from .summary import Summarizer
 from .titles import TitleNamer
+from .vector_index import index_pending
+
 
 log = logging.getLogger(__name__)
+
 
 SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
 EDIT_INTERVAL = 1.5  # seconds between edits while streaming
@@ -58,17 +64,21 @@ class ChatEngine:
         store: Storage,
         owner: Owner | None = None,
         public_key=None,
+        embed_fn=None,
     ):
         self.channel = channel
         self.llm = llm
         self.store = store
         self.num_ctx_override = config.num_ctx_override
         self.num_ctx = config.num_ctx_override or FALLBACK_CTX
+        self.embed_fn = embed_fn or embed  # tests pass a fake one
         self._ctx_model = None  # model the context size was last computed for
         self._shown_ids: list[int] = []  # order of the last /chats list
         self._confirmations = Confirmations()
         self._pulling = False  # True while a model download is running
         self._pull_task = None
+        self._index_lock = threading.Lock()  # one indexing run at a time
+        self._index_tasks: set = set()  # keeps background tasks from being dropped
         self.titles = TitleNamer(llm, store)
         self.summarizer = Summarizer(llm, store)
 
@@ -468,6 +478,41 @@ class ChatEngine:
         except Exception as e:  # a failed mid-stream edit is not worth crashing for
             log.debug("Edit skipped: %s", e)
 
+    async def _recall(self, conv: Conversation, question: str) -> str | None:
+        """Older messages that match the new question, ready for the prompt.
+        Only summarized messages are searched; the rest are already in the prompt.
+        Never raises: if search fails, the reply simply goes ahead without it."""
+        try:
+            if not recall.summarized_messages(self.store.path, conv.id):
+                return None
+            vectors = await asyncio.to_thread(self.embed_fn, [question])
+            found = recall.find_relevant(self.store, conv.id, vectors[0], EMBED_MODEL)
+        except Exception as e:
+            log.warning("Skipped looking up older messages: %s", e)
+            return None
+        if not found:
+            return None
+        log.info("Added %d older messages to the prompt", len(found))
+        return recall.format_recall(found)
+
+    def _start_indexing(self, conv_id: int, model: str) -> None:
+        """Embed the new messages in a background thread, after the reply is sent."""
+        task = asyncio.create_task(asyncio.to_thread(self._index_worker, conv_id, model))
+        self._index_tasks.add(task)
+        task.add_done_callback(self._index_tasks.discard)
+
+    def _index_worker(self, conv_id: int, model: str) -> None:
+        # Runs in a worker thread. SQLite connections can't be shared between threads,
+        # so this opens its own connection to the same database file.
+        with self._index_lock:
+            try:
+                store = Storage(self.store.path, model)
+                count = index_pending(store, conv_id, embed_fn=self.embed_fn)
+                if count:
+                    log.info("Indexed %d new messages for conversation %d", count, conv_id)
+            except Exception:
+                log.exception("Indexing failed; it will be tried again after the next reply")
+
     async def _reply(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()  # your message always wins over a title
         await self._update_ctx(conv.model)
@@ -486,6 +531,9 @@ class ChatEngine:
                 "role": "system",
                 "content": f"Summary of the earlier part of this chat:\n{summary}",
             })
+        recalled = await self._recall(conv, msg.text)
+        if recalled:
+            messages.append({"role": "system", "content": recalled})
         messages += self.store.get_active_messages(conv.id)
         messages.append({"role": "user", "content": msg.text})
 
@@ -545,4 +593,5 @@ class ChatEngine:
                 await self.channel.send(chat_id, extra)
             await self.channel.send(chat_id, parts[-1], footer)
 
+        self._start_indexing(conv.id, conv.model)  # background: new messages get vectors
         self.titles.start(conv.id, self.num_ctx)  # runs after the reply is sent

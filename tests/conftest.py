@@ -2,12 +2,15 @@
 
 Every test gets its own temporary owner file, so tests never read or change
 the real data/owner.json. Older tests that pass owner_id in their config are
-given that owner automatically.
+given that owner automatically. Every test also gets pretend free disk space,
+so results don't depend on how full the real disk is.
 """
 
 import pytest
 
 from localchat import owner as owner_module
+from localchat import pulling
+from localchat.context import GB
 from localchat.engine import ChatEngine
 from localchat.owner import Owner, OwnerInfo
 
@@ -26,3 +29,8 @@ def isolated_owner(tmp_path, monkeypatch):
         real_init(self, channel, llm, config, store, owner=owner, public_key=public_key)
 
     monkeypatch.setattr(ChatEngine, "__init__", init_with_config_owner)
+
+
+@pytest.fixture(autouse=True)
+def plenty_of_disk(monkeypatch):
+    monkeypatch.setattr(pulling, "free_disk_bytes", lambda: 500 * GB)

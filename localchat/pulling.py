@@ -1,7 +1,9 @@
-"""Download a GGUF model from Hugging Face through Ollama, after size and RAM checks."""
+"""Download a GGUF model from Hugging Face through Ollama, after size, RAM and disk checks."""
 
 import re
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 import ollama
@@ -10,10 +12,18 @@ from localchat import hub
 from localchat.context import GB
 
 MAX_MODEL_FRACTION = 0.5  # a model may use at most half of total RAM
+DISK_MARGIN = 1.2  # extra room for partial files while the download runs
+DISK_RESERVE = 1 * GB  # always leave 1 GB free for Windows and other apps
+OLLAMA_HOME = Path.home() / ".ollama"  # where Ollama keeps its models
 PREFERRED_QUANTS = ["Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "Q8_0"]
 TARGET_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?$")
 QUANT_PATTERN = re.compile(
     r"[-_.]((?:I?Q\d_[A-Za-z0-9_]+)|F16|BF16|F32)\.gguf$", re.IGNORECASE
+)
+INTERRUPTED = (
+    "The download was interrupted before it finished. Is the Ollama app still open? "
+    "Send the same /pull again to retry. Ollama usually keeps the parts it already "
+    "downloaded, so the retry can be faster."
 )
 
 
@@ -67,7 +77,7 @@ def pick_file(files: list[dict], quant: str | None = None) -> dict:
 
 
 def check_fits(size_bytes: int, total_ram: int) -> None:
-    """Raise PullError if the model would be too big for this machine."""
+    """Raise PullError if the model would be too big for this machine's RAM."""
     limit = total_ram * MAX_MODEL_FRACTION
     if size_bytes > limit:
         raise PullError(
@@ -77,7 +87,23 @@ def check_fits(size_bytes: int, total_ram: int) -> None:
         )
 
 
-def plan_download(target: str, total_ram: int) -> Plan:
+def free_disk_bytes() -> int:
+    """Free space where Ollama keeps its models (or your home folder if Ollama isn't set up)."""
+    folder = OLLAMA_HOME if OLLAMA_HOME.exists() else Path.home()
+    return shutil.disk_usage(folder).free
+
+
+def check_disk(size_bytes: int, free_bytes: int) -> None:
+    """Raise PullError if there isn't room for the download plus a safety margin."""
+    needed = size_bytes * DISK_MARGIN + DISK_RESERVE
+    if free_bytes < needed:
+        raise PullError(
+            f"This model needs about {needed / GB:.1f} GB free on disk, but only "
+            f"{free_bytes / GB:.1f} GB is free. Free some space, then try again."
+        )
+
+
+def plan_download(target: str, total_ram: int, free_disk: int | None = None) -> Plan:
     """Look up the model, pick a file and check it fits. Downloads nothing."""
     repo_id, quant = parse_target(target)
     try:
@@ -86,6 +112,9 @@ def plan_download(target: str, total_ram: int) -> Plan:
         raise PullError(str(error))
     chosen = pick_file(files, quant)
     check_fits(chosen["size"], total_ram)
+    if free_disk is None:
+        free_disk = free_disk_bytes()
+    check_disk(chosen["size"], free_disk)
     chosen_quant = quant_of(chosen["path"])
     if chosen_quant:
         ollama_name = f"hf.co/{repo_id}:{chosen_quant}"
@@ -122,6 +151,9 @@ def pull_model(name: str, on_progress=None) -> None:
                 last_reported = percent
                 on_progress(percent)
     except (ConnectionError, httpx.TransportError):
+        # If progress had already started, the connection dropped mid-download.
+        if layers:
+            raise PullError(INTERRUPTED)
         raise PullError("I can't reach Ollama. Open the Ollama app and try again.")
     except ollama.ResponseError as error:
         if getattr(error, "status_code", None) == 404:

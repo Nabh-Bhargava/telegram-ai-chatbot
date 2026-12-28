@@ -1,15 +1,14 @@
-"""SQLite storage: conversations, messages, summaries, usage and settings.
-
-One file (data/chat.db). Each conversation owns its messages, summary and
-per-chat usage. Deleting a conversation removes all of them through
+"""SQLite storage: conversations, messages, summaries, usage, settings and vectors.
+One file (data/chat.db). Each conversation owns its messages, summary, per-chat usage
+and message vectors. Deleting a conversation removes all of them through
 ON DELETE CASCADE. Lifetime totals live in their own row and are only
 wiped by forget_all().
 """
-
 from __future__ import annotations
 
 import sqlite3
 import time
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +16,7 @@ from typing import Iterator
 
 PLACEHOLDER_NAME = "New chat"
 FALLBACK_TITLE_CHARS = 30
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ACTIVE_KEY = "active_conversation_id"
 
 _SCHEMA = [
@@ -38,6 +37,12 @@ _SCHEMA = [
         summarized      INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id)",
+    """CREATE TABLE IF NOT EXISTS message_embeddings (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        model      TEXT    NOT NULL,
+        dims       INTEGER NOT NULL,
+        vector     BLOB    NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS summaries (
         conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
         text            TEXT NOT NULL
@@ -143,6 +148,8 @@ class Storage:
             self._backup()
             self._migrate_legacy()
         else:
+            # Covers new databases and version 2 databases. Every statement uses
+            # IF NOT EXISTS, so existing tables and messages are left alone.
             with self._tx() as c:
                 _create_schema(c)
                 c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -168,12 +175,10 @@ class Storage:
             for table in ("messages", "summaries", "usage"):
                 c.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
             _create_schema(c)
-
             chat_ids = [row[0] for row in c.execute(
                 "SELECT chat_id FROM messages_old "
                 "UNION SELECT chat_id FROM summaries_old "
                 "UNION SELECT chat_id FROM usage_old ORDER BY 1")]
-
             for number, chat_id in enumerate(chat_ids, start=1):
                 first_user = c.execute(
                     "SELECT content FROM messages_old "
@@ -202,21 +207,18 @@ class Storage:
                     "SELECT ?, prompt_tokens, reply_tokens, replies, last_context "
                     "FROM usage_old WHERE chat_id = ?",
                     (conv_id, chat_id))
-
             totals = c.execute(
                 "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(reply_tokens), 0), "
                 "COALESCE(SUM(replies), 0) FROM usage_old").fetchone()
             c.execute(
                 "UPDATE lifetime_usage SET prompt_tokens = ?, reply_tokens = ?, replies = ? WHERE id = 1",
                 tuple(totals))
-
             if chat_ids:
                 newest = c.execute(
                     "SELECT id FROM conversations ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
                 c.execute(
                     "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                     (ACTIVE_KEY, str(newest[0])))
-
             for table in ("messages", "summaries", "usage"):
                 c.execute(f"DROP TABLE {table}_old")
             c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -321,7 +323,7 @@ class Storage:
         return self.active_conversation()
 
     def forget_all(self) -> Conversation:
-        """Delete every chat, summary and total. Leaves one empty "New chat"."""
+        """Delete every chat, summary, vector and total. Leaves one empty "New chat"."""
         with self._tx():
             self._conn.execute("DELETE FROM conversations")
             self._conn.execute("DELETE FROM settings WHERE key = ?", (ACTIVE_KEY,))
@@ -354,7 +356,7 @@ class Storage:
             "WHERE conversation_id = ? AND summarized = 0 ORDER BY id",
             (conversation_id,)).fetchall()
         return [{"role": row["role"], "content": row["content"]} for row in rows]
-    
+
     def get_active_rows(self, conversation_id: int) -> list[dict]:
         """Like get_active_messages, but with each message's id (needed for folding)."""
         rows = self._conn.execute(
@@ -374,10 +376,9 @@ class Storage:
             self._conn.execute(
                 "UPDATE messages SET summarized = 1 WHERE conversation_id = ? AND id <= ?",
                 (conversation_id, last_message_id))
-    
 
     def reset_conversation(self, conversation_id: int) -> None:
-        """Clear this chat's messages and summary. Keeps its name and usage totals."""
+        """Clear this chat's messages, vectors and summary. Keeps its name and usage totals."""
         with self._tx():
             self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
             self._conn.execute("DELETE FROM summaries WHERE conversation_id = ?", (conversation_id,))
@@ -394,6 +395,44 @@ class Storage:
             "INSERT INTO summaries (conversation_id, text) VALUES (?, ?) "
             "ON CONFLICT(conversation_id) DO UPDATE SET text = excluded.text",
             (conversation_id, text))
+
+    # ------------------------------------------------------------------
+    # Message vectors (for finding older messages by meaning)
+    # ------------------------------------------------------------------
+
+    def save_embedding(self, message_id: int, model: str, vector: list[float]) -> None:
+        """Store one message's vector as compact float32 bytes."""
+        blob = array("f", vector).tobytes()
+        self._conn.execute(
+            "INSERT OR REPLACE INTO message_embeddings (message_id, model, dims, vector) "
+            "VALUES (?, ?, ?, ?)",
+            (message_id, model, len(vector), blob))
+
+    def load_embeddings(self, conversation_id: int, model: str) -> list[tuple[int, list[float]]]:
+        """(message_id, vector) for every message in this chat embedded with this model.
+        Summarized messages are included, because they can still be relevant."""
+        rows = self._conn.execute(
+            "SELECT e.message_id, e.vector FROM message_embeddings e "
+            "JOIN messages m ON m.id = e.message_id "
+            "WHERE m.conversation_id = ? AND e.model = ? ORDER BY e.message_id",
+            (conversation_id, model)).fetchall()
+        result = []
+        for row in rows:
+            vector = array("f")
+            vector.frombytes(row["vector"])
+            result.append((row["message_id"], list(vector)))
+        return result
+
+    def messages_without_embedding(self, conversation_id: int, model: str) -> list[dict]:
+        """Messages in this chat that have no vector for this model yet.
+        Blank messages are skipped, since there is nothing to embed."""
+        rows = self._conn.execute(
+            "SELECT m.id, m.content FROM messages m "
+            "LEFT JOIN message_embeddings e ON e.message_id = m.id AND e.model = ? "
+            "WHERE m.conversation_id = ? AND e.message_id IS NULL AND TRIM(m.content) <> '' "
+            "ORDER BY m.id",
+            (model, conversation_id)).fetchall()
+        return [{"id": row["id"], "content": row["content"]} for row in rows]
 
     # ------------------------------------------------------------------
     # Usage (informational only, no limits)

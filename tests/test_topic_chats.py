@@ -67,14 +67,3 @@ def test_switch_to_chat_without_topic_explains(tmp_path):
 
     _, text, _ = channel.sent[-1]
     assert "has no topic" in text
-
-
-def test_forget_is_still_refused_in_topic_mode(tmp_path):
-    channel = FakeChannel()
-    engine = make_engine(tmp_path, channel)
-    make_linked_chat(engine, "Music", 55)
-
-    asyncio.run(engine.handle(command("forget", thread_id=55)))
-
-    _, text, _ = channel.sent[-1]
-    assert "next step" in text

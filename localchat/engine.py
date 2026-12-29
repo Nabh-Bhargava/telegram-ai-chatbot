@@ -34,18 +34,17 @@ EXPIRED = "That confirmation expired or was already used. Send /forget or /forge
 PRIVATE_TEXT = "This bot is private. Send /start followed by your passkey."
 # Commands that also work outside a topic (in the main chat, or in an empty topic).
 GLOBAL_COMMANDS = {"start", "help", "search", "pull", "models", "chats", "switch"}
-# Commands that will get a topic version in Step 4b-5 (forget) and are refused in topic mode until then.
-# /new is not here: in topic mode it already works everywhere.
-TOPIC_LATER = {"forget"}
 GENERAL_HINT = (
     "Chats live in topics. Open a topic to talk to the AI. "
     "Commands like /help, /search and /pull work here."
 )
 CHAT_ONLY = "That command works inside one of your chat topics. Open a topic and try again."
-TOPIC_LATER_TEXT = "Deleting chats from topics is coming in the next step."
 TOPIC_FAILED = (
     "⚠️ I couldn't create a topic. Check that Threaded Mode is on in BotFather "
     "(Bot Settings, Threads Settings)."
+)
+TOPIC_DELETE_FAILED = (
+    "\n⚠️ I couldn't delete its topic in Telegram. You can delete that topic by hand."
 )
 HELP_TEXT = (
     "Chats:\n"
@@ -233,12 +232,16 @@ class ChatEngine:
                 **self._where(msg),
             )
             return
-        if self._topics_on() and msg.command in TOPIC_LATER:
-            await self._no_chat(msg, TOPIC_LATER_TEXT)
-            return
         # In topic mode /new works without a chat: it is how new chats are started there.
         new_in_topics = self._topics_on() and msg.command == "new"
-        if conv is None and msg.command not in GLOBAL_COMMANDS and not new_in_topics:
+        # /forget all works from the main chat too, since it deletes everything.
+        forget_all = msg.command == "forget" and msg.args.lower().split()[:1] == ["all"]
+        if (
+            conv is None
+            and msg.command not in GLOBAL_COMMANDS
+            and not new_in_topics
+            and not forget_all
+        ):
             await self._no_chat(msg, CHAT_ONLY)
             return
         try:
@@ -462,7 +465,7 @@ class ChatEngine:
     # ---------- delete ----------
 
 
-    async def _cmd_forget(self, msg: Message, conv: Conversation) -> None:
+    async def _cmd_forget(self, msg: Message, conv: Conversation | None) -> None:
         words = msg.args.lower().split()
 
 
@@ -477,12 +480,19 @@ class ChatEngine:
             return
 
 
+        topic_mode = self._topics_on()
         if not words:
             target = conv.id
-            warning = f"Permanently delete the chat \"{conv.name}\" and its messages?"
+            if topic_mode:
+                warning = f"Permanently delete the chat \"{conv.name}\", its messages and its topic?"
+            else:
+                warning = f"Permanently delete the chat \"{conv.name}\" and its messages?"
         elif words == ["all"]:
             target = None
-            warning = "Permanently delete ALL chats, summaries and usage totals?"
+            if topic_mode:
+                warning = "Permanently delete ALL chats, their topics, summaries and usage totals?"
+            else:
+                warning = "Permanently delete ALL chats, summaries and usage totals?"
         else:
             raise ConversationError("Use /forget or /forget all")
 
@@ -496,15 +506,38 @@ class ChatEngine:
         )
 
 
+    async def _remove_topic(self, link) -> bool:
+        """Topic mode: delete the Telegram topic for a chat. Returns False if Telegram refused.
+        The chat is still removed locally either way, so a failure never leaves half a delete."""
+        try:
+            await self.channel.delete_topic(link.chat_id, link.message_thread_id)
+            return True
+        except Exception:
+            log.exception("Could not delete topic %d", link.message_thread_id)
+            return False
+
+
     async def _delete(self, chat_id: int, pending: Pending) -> None:
         await self.titles.stop()
+        # Results are sent to the main chat (no topic): the topic being deleted can't hold them.
         if pending.is_all:
+            topic_failures = 0
+            if self._topics_on():
+                for link in self.store.list_topics():
+                    if not await self._remove_topic(link):
+                        topic_failures += 1
             self.store.forget_all()
             # database backups also contain old messages
             for backup in self.store.path.parent.glob(self.store.path.name + ".bak*"):
                 backup.unlink(missing_ok=True)
             self._shown_ids = []
-            await self.channel.send(chat_id, "Everything has been deleted.")
+            text = "Everything has been deleted."
+            if topic_failures:
+                text += (
+                    f"\n⚠️ {topic_failures} topic(s) couldn't be deleted in Telegram. "
+                    "You can delete them by hand."
+                )
+            await self.channel.send(chat_id, text)
             return
 
 
@@ -514,10 +547,19 @@ class ChatEngine:
             return
 
 
+        topic_ok = True
+        if self._topics_on():
+            link = self.store.get_topic(conv.id)
+            if link is not None:
+                topic_ok = await self._remove_topic(link)
         now_active = self.store.delete_conversation(conv.id)
-        await self.channel.send(
-            chat_id, f"Deleted \"{conv.name}\". You are now in \"{now_active.name}\"."
-        )
+        if self._topics_on():
+            text = f"Deleted \"{conv.name}\" and its topic."
+            if not topic_ok:
+                text += TOPIC_DELETE_FAILED
+        else:
+            text = f"Deleted \"{conv.name}\". You are now in \"{now_active.name}\"."
+        await self.channel.send(chat_id, text)
 
 
     # ---------- info and models ----------

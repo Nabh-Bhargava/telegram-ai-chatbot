@@ -33,16 +33,16 @@ CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on c
 EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
 PRIVATE_TEXT = "This bot is private. Send /start followed by your passkey."
 # Commands that also work outside a topic (in the main chat, or in an empty topic).
-GLOBAL_COMMANDS = {"start", "help", "search", "pull", "models"}
-# Commands that will get a topic version in Steps 4b-5 and 4b-6. Until then they are refused in topic mode.
+GLOBAL_COMMANDS = {"start", "help", "search", "pull", "models", "chats", "switch"}
+# Commands that will get a topic version in Step 4b-5 (forget) and are refused in topic mode until then.
 # /new is not here: in topic mode it already works everywhere.
-TOPIC_LATER = {"chats", "switch", "forget"}
+TOPIC_LATER = {"forget"}
 GENERAL_HINT = (
     "Chats live in topics. Open a topic to talk to the AI. "
     "Commands like /help, /search and /pull work here."
 )
 CHAT_ONLY = "That command works inside one of your chat topics. Open a topic and try again."
-TOPIC_LATER_TEXT = "Managing chats from topics is coming in the next step."
+TOPIC_LATER_TEXT = "Deleting chats from topics is coming in the next step."
 TOPIC_FAILED = (
     "⚠️ I couldn't create a topic. Check that Threaded Mode is on in BotFather "
     "(Bot Settings, Threads Settings)."
@@ -352,6 +352,37 @@ class ChatEngine:
         return shown + list(by_id.values())
 
 
+    def _topic_url(self, link) -> str | None:
+        """Link that opens a topic: https://t.me/<bot username>/<topic id>."""
+        username = getattr(self.channel, "bot_username", None)
+        if not username:
+            return None
+        return f"https://t.me/{username}/{link.message_thread_id}"
+
+
+    async def _list_topic_chats(self, msg: Message, active_id: int | None) -> None:
+        """Topic mode: list chats that have a topic, each as a link that opens it."""
+        links = {link.conversation_id: link for link in self.store.list_topics()}
+        convs = [c for c in self._listed() if c.id in links][:CHATS_PER_PAGE]
+        self._shown_ids = [c.id for c in convs]
+        if not convs:
+            await self.channel.send(
+                msg.chat_id, "No chats with a topic yet. Send /new Name to start one.",
+                **self._where(msg),
+            )
+            return
+        lines = []
+        for number, conv in enumerate(convs, start=1):
+            mark = "▶ " if conv.id == active_id else ""
+            url = self._topic_url(links[conv.id]) or "open its topic in your sidebar"
+            lines.append(f"{number}. {mark}{conv.name}: {url}")
+        await self.channel.send(
+            msg.chat_id,
+            "Your chats (tap a link to open its topic):\n\n" + "\n".join(lines),
+            **self._where(msg),
+        )
+
+
     async def _show_chats(
         self, chat_id: int, active_id: int, start: int = 0, thread_id: int | None = None
     ) -> None:
@@ -371,7 +402,10 @@ class ChatEngine:
         )
 
 
-    async def _cmd_chats(self, msg: Message, conv: Conversation) -> None:
+    async def _cmd_chats(self, msg: Message, conv: Conversation | None) -> None:
+        if self._topics_on():
+            await self._list_topic_chats(msg, conv.id if conv else None)
+            return
         await self._show_chats(msg.chat_id, conv.id, thread_id=msg.thread_id)
 
 
@@ -381,8 +415,24 @@ class ChatEngine:
         await self.channel.send(chat_id, f"Switched to: {conv.name}\n{count} messages · {conv.model}")
 
 
-    async def _cmd_switch(self, msg: Message, conv: Conversation) -> None:
+    async def _cmd_switch(self, msg: Message, conv: Conversation | None) -> None:
         target = find_conversation(msg.args, self._listed())
+        if self._topics_on():
+            # Topics replace switching: /switch sends the link to that chat's topic.
+            link = self.store.get_topic(target.id)
+            if link is None:
+                await self.channel.send(
+                    msg.chat_id,
+                    f"\"{target.name}\" has no topic, so there is nothing to open. "
+                    "Send /new Name to start a chat with a topic.",
+                    **self._where(msg),
+                )
+                return
+            url = self._topic_url(link) or f"open the topic named \"{target.name}\" in your sidebar"
+            await self.channel.send(
+                msg.chat_id, f"Open \"{target.name}\" here: {url}", **self._where(msg)
+            )
+            return
         await self._switch_to(msg.chat_id, target)
 
 

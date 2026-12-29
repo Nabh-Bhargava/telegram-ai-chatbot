@@ -54,3 +54,7 @@ class Channel(ABC):
     async def delete_topic(self, chat_id: int, thread_id: int) -> None:
         """Delete a topic and its messages. Channels without topics don't need to override this."""
         raise NotImplementedError("This channel does not support topics.")
+
+    async def rename_topic(self, chat_id: int, thread_id: int, name: str) -> None:
+        """Give an existing topic a new name. Channels without topics don't need to override this."""
+        raise NotImplementedError("This channel does not support topics.")

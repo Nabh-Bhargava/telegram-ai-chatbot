@@ -1,7 +1,6 @@
 import html
 import logging
 
-
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, NetworkError
@@ -13,12 +12,12 @@ from telegram.ext import (
     filters,
 )
 
-
 from ..topics import topics_active
 from .base import Channel, Handler, Message
 
 
 log = logging.getLogger(__name__)
+
 
 TOPIC_NAME_LIMIT = 128  # Telegram's maximum topic name length
 
@@ -170,6 +169,21 @@ class TelegramChannel(Channel):
             if "not found" in text or "invalid" in text:
                 # Already deleted (for example by hand in Telegram): nothing left to do.
                 log.info("Topic %s was already gone: %s", thread_id, e)
+                return
+            raise
+
+    async def rename_topic(self, chat_id: int, thread_id: int, name: str) -> None:
+        try:
+            await self._app.bot.edit_forum_topic(
+                chat_id=chat_id, message_thread_id=thread_id, name=name[:TOPIC_NAME_LIMIT]
+            )
+        except BadRequest as e:
+            text = str(e).lower()
+            if "not modified" in text or "not_modified" in text:
+                return  # Telegram already has this name
+            if "not found" in text or "invalid" in text:
+                # The topic was deleted by hand: nothing to rename.
+                log.info("Topic %s is gone, so it was not renamed: %s", thread_id, e)
                 return
             raise
 

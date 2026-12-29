@@ -17,7 +17,7 @@ def main():
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing. Add it to .env")
 
     store = Storage(config.db_path, config.default_model)
-    channel = TelegramChannel(config.telegram_token)
+    channel = TelegramChannel(config.telegram_token, topics_mode=config.topics_mode)
     engine = ChatEngine(channel, OllamaLLM(), config, store)
     log.info("Starting with default model %s, database %s", config.default_model, config.db_path)
     channel.run(engine.handle)

@@ -14,6 +14,7 @@ class Message:
     command: str = ""
     args: str = ""
     button: str = ""  # data of a tapped button, e.g. "switch:3"
+    thread_id: int | None = None  # Telegram topic the message was sent in, if any
 
 
 Handler = Callable[[Message], Awaitable[None]]
@@ -27,11 +28,14 @@ class Channel(ABC):
         """Start listening. Call handler(message) for every incoming message."""
 
     @abstractmethod
-    async def send(self, chat_id: int, text: str, footer: str = "") -> int:
-        """Send a message and return its id. The footer is shown in small italics."""
+    async def send(self, chat_id: int, text: str, footer: str = "", thread_id: int | None = None) -> int:
+        """Send a message and return its id. The footer is shown in small italics.
+        thread_id puts the message into a topic; None means the main chat."""
 
     @abstractmethod
-    async def send_choices(self, chat_id: int, text: str, choices: list[tuple[str, str]]) -> int:
+    async def send_choices(
+        self, chat_id: int, text: str, choices: list[tuple[str, str]], thread_id: int | None = None
+    ) -> int:
         """Send a message with one button per (label, data) pair."""
 
     @abstractmethod
@@ -39,5 +43,5 @@ class Channel(ABC):
         """Replace the text of a message already sent (used for streaming)."""
 
     @abstractmethod
-    async def typing(self, chat_id: int) -> None:
+    async def typing(self, chat_id: int, thread_id: int | None = None) -> None:
         """Show a 'typing...' indicator."""

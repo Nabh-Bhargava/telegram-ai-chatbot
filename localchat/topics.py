@@ -10,6 +10,15 @@ from collections.abc import Iterable
 TopicMap = dict  # {(chat_id, message_thread_id): conversation_id}
 
 
+def topics_active(mode: str, threaded_mode_on: bool) -> bool:
+    """Whether topic mode is used. 'on' and 'off' override BotFather; 'auto' follows it."""
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return threaded_mode_on
+
+
 def build_map(links: Iterable) -> TopicMap:
     """Turn stored topic links (anything with chat_id, message_thread_id and
     conversation_id) into the lookup table used by route()."""

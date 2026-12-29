@@ -1,6 +1,7 @@
 import html
 import logging
 
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, Conflict, NetworkError
@@ -12,10 +13,14 @@ from telegram.ext import (
     filters,
 )
 
+
 from ..topics import topics_active
 from .base import Channel, Handler, Message
 
+
 log = logging.getLogger(__name__)
+
+TOPIC_NAME_LIMIT = 128  # Telegram's maximum topic name length
 
 
 def _thread_kwargs(thread_id: int | None) -> dict:
@@ -148,6 +153,25 @@ class TelegramChannel(Channel):
         await self._app.bot.send_chat_action(
             chat_id=chat_id, action=ChatAction.TYPING, **_thread_kwargs(thread_id)
         )
+
+    async def create_topic(self, chat_id: int, name: str) -> int:
+        topic = await self._app.bot.create_forum_topic(
+            chat_id=chat_id, name=name[:TOPIC_NAME_LIMIT]
+        )
+        return topic.message_thread_id
+
+    async def delete_topic(self, chat_id: int, thread_id: int) -> None:
+        try:
+            await self._app.bot.delete_forum_topic(
+                chat_id=chat_id, message_thread_id=thread_id
+            )
+        except BadRequest as e:
+            text = str(e).lower()
+            if "not found" in text or "invalid" in text:
+                # Already deleted (for example by hand in Telegram): nothing left to do.
+                log.info("Topic %s was already gone: %s", thread_id, e)
+                return
+            raise
 
     async def _on_error(self, update, context: ContextTypes.DEFAULT_TYPE):
         err = context.error

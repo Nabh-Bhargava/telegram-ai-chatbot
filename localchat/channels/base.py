@@ -45,3 +45,12 @@ class Channel(ABC):
     @abstractmethod
     async def typing(self, chat_id: int, thread_id: int | None = None) -> None:
         """Show a 'typing...' indicator."""
+
+    async def create_topic(self, chat_id: int, name: str) -> int:
+        """Create a topic in the chat and return its thread id.
+        Channels without topics don't need to override this."""
+        raise NotImplementedError("This channel does not support topics.")
+
+    async def delete_topic(self, chat_id: int, thread_id: int) -> None:
+        """Delete a topic and its messages. Channels without topics don't need to override this."""
+        raise NotImplementedError("This channel does not support topics.")

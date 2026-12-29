@@ -404,6 +404,15 @@ class Storage:
             "UPDATE conversation_topics SET stale = ?, fail_count = ? WHERE conversation_id = ?",
             (1 if stale else 0, fail_count, conversation_id))
 
+    def relink_topic(self, conversation_id: int, message_thread_id: int) -> None:
+        """Point a chat at a new Telegram topic, used when its old topic was deleted.
+        Clears the stale flag and the failure count. Raises sqlite3.IntegrityError if
+        another chat already uses that topic."""
+        self._conn.execute(
+            "UPDATE conversation_topics SET message_thread_id = ?, stale = 0, fail_count = 0 "
+            "WHERE conversation_id = ?",
+            (message_thread_id, conversation_id))
+
     # ------------------------------------------------------------------
     # Messages and summaries (per conversation)
     # ------------------------------------------------------------------

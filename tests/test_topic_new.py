@@ -57,6 +57,17 @@ def make_engine(tmp_path, channel):
     return ChatEngine(channel, llm=None, config=config, store=store, owner=owner)
 
 
+def record_replies(engine):
+    """Replace the AI reply with a recorder, so these tests need no model."""
+    replied = []
+
+    async def fake_reply(msg, conv):
+        replied.append((msg.thread_id, conv.id))
+
+    engine._reply = fake_reply
+    return replied
+
+
 def new_command(args="", thread_id=None):
     return Message(
         user_id=OWNER,
@@ -107,3 +118,44 @@ def test_failed_topic_creation_leaves_no_chat_behind(tmp_path):
     assert len(engine.store.list_conversations()) == before
     assert engine.store.list_topics() == []
     assert any("couldn't create a topic" in text for _, text, _ in channel.sent)
+
+
+def test_text_in_empty_topic_creates_linked_chat_and_replies(tmp_path):
+    channel = FakeChannel()
+    engine = make_engine(tmp_path, channel)
+    replied = record_replies(engine)
+    before = len(engine.store.list_conversations())
+
+    message = Message(user_id=OWNER, chat_id=CHAT, text="hi", thread_id=55)
+    asyncio.run(engine.handle(message))
+
+    assert len(engine.store.list_conversations()) == before + 1
+    links = engine.store.list_topics()
+    assert [(link.chat_id, link.message_thread_id) for link in links] == [(CHAT, 55)]
+    assert replied == [(55, links[0].conversation_id)]
+    assert channel.topics == []  # no extra topic was created
+
+
+def test_new_inside_empty_topic_names_it_without_making_another_topic(tmp_path):
+    channel = FakeChannel()
+    engine = make_engine(tmp_path, channel)
+
+    asyncio.run(engine.handle(new_command("Music", thread_id=55)))
+
+    assert channel.topics == []
+    inside = Message(user_id=OWNER, chat_id=CHAT, text="hi", thread_id=55)
+    conv = engine._current_conversation(inside)
+    assert conv is not None
+    assert conv.name == "Music"
+
+
+def test_second_message_in_same_topic_uses_the_same_chat(tmp_path):
+    channel = FakeChannel()
+    engine = make_engine(tmp_path, channel)
+    replied = record_replies(engine)
+
+    asyncio.run(engine.handle(Message(user_id=OWNER, chat_id=CHAT, text="hi", thread_id=55)))
+    asyncio.run(engine.handle(Message(user_id=OWNER, chat_id=CHAT, text="again", thread_id=55)))
+
+    assert len(replied) == 2
+    assert replied[0][1] == replied[1][1]

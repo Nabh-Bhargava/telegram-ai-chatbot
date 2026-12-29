@@ -32,7 +32,7 @@ TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room
 CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
 EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
 PRIVATE_TEXT = "This bot is private. Send /start followed by your passkey."
-# Commands that also work outside a topic (in the main chat, or in an unlinked topic).
+# Commands that also work outside a topic (in the main chat, or in an empty topic).
 GLOBAL_COMMANDS = {"start", "help", "search", "pull", "models"}
 # Commands that will get a topic version in Steps 4b-5 and 4b-6. Until then they are refused in topic mode.
 # /new is not here: in topic mode it already works everywhere.
@@ -41,7 +41,6 @@ GENERAL_HINT = (
     "Chats live in topics. Open a topic to talk to the AI. "
     "Commands like /help, /search and /pull work here."
 )
-UNLINKED_HINT = "This topic isn't linked to a chat, so I can't answer here. Use a topic created by the bot."
 CHAT_ONLY = "That command works inside one of your chat topics. Open a topic and try again."
 TOPIC_LATER_TEXT = "Managing chats from topics is coming in the next step."
 TOPIC_FAILED = (
@@ -125,7 +124,7 @@ class ChatEngine:
 
 
         # The chat is decided once here, then passed on explicitly. None means no chat
-        # (topic mode only: the main chat, or a topic that is not linked to a chat).
+        # (topic mode only: the main chat, or an empty topic not linked to a chat yet).
         conv = self._current_conversation(msg)
 
 
@@ -133,9 +132,13 @@ class ChatEngine:
             await self._button(msg, conv)
         elif msg.is_command:
             await self._command(msg, conv)
+        elif conv is None and msg.thread_id is None:
+            # Main chat in topic mode: chats are started with /new, not by typing here.
+            await self._no_chat(msg, GENERAL_HINT)
         elif conv is None:
-            hint = GENERAL_HINT if msg.thread_id is None else UNLINKED_HINT
-            await self._no_chat(msg, hint)
+            # An empty topic (for example from Telegram's New Thread) becomes a chat now.
+            conv = self._adopt_topic(msg)
+            await self._reply(msg, conv)
         else:
             await self._reply(msg, conv)
 
@@ -290,10 +293,30 @@ class ChatEngine:
     async def _cmd_new(self, msg: Message, conv: Conversation | None) -> None:
         name = " ".join(msg.args.split())
         if self._topics_on():
+            if conv is None and msg.thread_id is not None:
+                # /new inside an empty topic names that topic instead of making another one.
+                new = self._adopt_topic(msg, name)
+                await self.channel.send(
+                    msg.chat_id,
+                    f"Started a new chat: {new.name}\nSend a message here to talk to the AI.",
+                    thread_id=msg.thread_id,
+                )
+                return
             await self._new_topic_chat(msg, name)
             return
         new = self.store.create_conversation(name=name or None, model=conv.model)
         await self.channel.send(msg.chat_id, f"Started a new chat: {new.name}", **self._where(msg))
+
+
+    def _adopt_topic(self, msg: Message, name: str = "") -> Conversation:
+        """Topic mode: an empty topic becomes a chat. Used when someone types in, or uses
+        /new in, a topic that is not linked to any chat yet (for example one made with
+        Telegram's New Thread). Nothing here awaits, so two messages can't race."""
+        model = self.store.active_conversation().model
+        new = self.store.create_conversation(name=name or None, model=model)
+        self.store.link_topic(new.id, msg.chat_id, msg.thread_id)
+        log.info("Linked topic %d to new chat %d", msg.thread_id, new.id)
+        return new
 
 
     async def _new_topic_chat(self, msg: Message, name: str) -> None:

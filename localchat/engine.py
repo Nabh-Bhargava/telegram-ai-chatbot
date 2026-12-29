@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 
 
-
 from . import hub, passkeys, pulling, recall, topics
 from .channels.base import Channel, Message
 from .config import Config
@@ -21,9 +20,7 @@ from .titles import TitleNamer
 from .vector_index import index_pending
 
 
-
 log = logging.getLogger(__name__)
-
 
 
 SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
@@ -68,10 +65,8 @@ HELP_TEXT = (
 )
 
 
-
 def short(name: str, limit: int = 30) -> str:
     return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
-
 
 
 class ChatEngine:
@@ -98,15 +93,14 @@ class ChatEngine:
         self._pull_task = None
         self._index_lock = threading.Lock()  # one indexing run at a time
         self._index_tasks: set = set()  # keeps background tasks from being dropped
-        self.titles = TitleNamer(llm, store)
+        # When a title is saved, the chat's Telegram topic gets the same name.
+        self.titles = TitleNamer(llm, store, on_named=self._sync_topic_name)
         self.summarizer = Summarizer(llm, store)
-
 
         # Owner lock state. public_key is None in normal use (loaded when needed).
         self.owner = owner or Owner()
         self._owner_info: OwnerInfo | None = self.owner.load()
         self._public_key = public_key
-
 
     async def handle(self, msg: Message) -> None:
         # Owner lock: this must stay first, before any processing.
@@ -121,11 +115,9 @@ class ChatEngine:
             log.warning("Ignored a message from user id %d (not the owner)", msg.user_id)
             return
 
-
         # The chat is decided once here, then passed on explicitly. None means no chat
         # (topic mode only: the main chat, or an empty topic not linked to a chat yet).
         conv = self._current_conversation(msg)
-
 
         if msg.button:
             await self._button(msg, conv)
@@ -141,11 +133,9 @@ class ChatEngine:
         else:
             await self._reply(msg, conv)
 
-
     def _topics_on(self) -> bool:
         """True when this bot is running in topic mode (decided at startup by the channel)."""
         return bool(getattr(self.channel, "topics_enabled", False))
-
 
     def _current_conversation(self, msg: Message) -> Conversation | None:
         """Which chat this message belongs to.
@@ -160,7 +150,6 @@ class ChatEngine:
             return None
         return self.store.get_conversation(conv_id)
 
-
     def _thread_kw(self, thread_id: int | None) -> dict:
         """Extra argument that keeps a reply in the same topic. Empty in flat mode,
         so flat-mode calls look exactly as they did before topics."""
@@ -168,24 +157,19 @@ class ChatEngine:
             return {}
         return {"thread_id": thread_id}
 
-
     def _where(self, msg: Message) -> dict:
         return self._thread_kw(msg.thread_id)
-
 
     async def _no_chat(self, msg: Message, text: str) -> None:
         await self.channel.send(msg.chat_id, text, **self._where(msg))
 
-
     # ---------- owner claim (passkeys) ----------
-
 
     async def _claim(self, msg: Message) -> None:
         passkey = msg.args.strip()
         if not passkey:
             await self.channel.send(msg.chat_id, PRIVATE_TEXT)
             return
-
 
         public_key = self._public_key or passkeys.load_public_key()
         try:
@@ -196,7 +180,6 @@ class ChatEngine:
             await self.channel.send(msg.chat_id, f"⚠️ {e} Check it and send /start <passkey> again.")
             return
 
-
         self._owner_info = OwnerInfo(user_id=msg.user_id, label=label)
         self.owner.save(self._owner_info)
         log.info("Owner claimed by %s (user id %d)", label, msg.user_id)
@@ -204,9 +187,7 @@ class ChatEngine:
             msg.chat_id, f"Welcome, {label}! You now own this bot.\n\n{HELP_TEXT}"
         )
 
-
     # ---------- commands and buttons ----------
-
 
     async def _command(self, msg: Message, conv: Conversation | None) -> None:
         handlers = {
@@ -249,7 +230,6 @@ class ChatEngine:
         except (ConversationError, LLMError) as e:
             await self.channel.send(msg.chat_id, f"⚠️ {e}", **self._where(msg))
 
-
     async def _button(self, msg: Message, conv: Conversation | None) -> None:
         action, _, value = msg.button.partition(":")
         if not value.isdecimal():
@@ -257,7 +237,6 @@ class ChatEngine:
         if conv is None and action not in ("confirm", "cancel"):
             await self._no_chat(msg, CHAT_ONLY)
             return
-
 
         if action == "switch":
             target = self.store.get_conversation(int(value))
@@ -276,7 +255,6 @@ class ChatEngine:
             else:
                 await self._delete(msg.chat_id, pending)
 
-
     async def _cmd_start(self, msg: Message, conv: Conversation | None) -> None:
         if conv is None:
             await self.channel.send(msg.chat_id, HELP_TEXT, **self._where(msg))
@@ -288,10 +266,8 @@ class ChatEngine:
             **self._where(msg),
         )
 
-
     async def _cmd_help(self, msg: Message, conv: Conversation | None) -> None:
         await self.channel.send(msg.chat_id, HELP_TEXT, **self._where(msg))
-
 
     async def _cmd_new(self, msg: Message, conv: Conversation | None) -> None:
         name = " ".join(msg.args.split())
@@ -310,7 +286,6 @@ class ChatEngine:
         new = self.store.create_conversation(name=name or None, model=conv.model)
         await self.channel.send(msg.chat_id, f"Started a new chat: {new.name}", **self._where(msg))
 
-
     def _adopt_topic(self, msg: Message, name: str = "") -> Conversation:
         """Topic mode: an empty topic becomes a chat. Used when someone types in, or uses
         /new in, a topic that is not linked to any chat yet (for example one made with
@@ -320,7 +295,6 @@ class ChatEngine:
         self.store.link_topic(new.id, msg.chat_id, msg.thread_id)
         log.info("Linked topic %d to new chat %d", msg.thread_id, new.id)
         return new
-
 
     async def _new_topic_chat(self, msg: Message, name: str) -> None:
         """Topic mode: create a chat, create a Telegram topic for it, and link the two."""
@@ -346,7 +320,6 @@ class ChatEngine:
             msg.chat_id, f"Created \"{new.name}\". It is in your topic list.", **where
         )
 
-
     def _listed(self) -> list[Conversation]:
         """Chats in the order last shown, so numbers stay the same."""
         convs = self.store.list_conversations()
@@ -354,14 +327,12 @@ class ChatEngine:
         shown = [by_id.pop(i) for i in self._shown_ids if i in by_id]
         return shown + list(by_id.values())
 
-
     def _topic_url(self, link) -> str | None:
         """Link that opens a topic: https://t.me/<bot username>/<topic id>."""
         username = getattr(self.channel, "bot_username", None)
         if not username:
             return None
         return f"https://t.me/{username}/{link.message_thread_id}"
-
 
     async def _list_topic_chats(self, msg: Message, active_id: int | None) -> None:
         """Topic mode: list chats that have a topic, each as a link that opens it."""
@@ -385,7 +356,6 @@ class ChatEngine:
             **self._where(msg),
         )
 
-
     async def _show_chats(
         self, chat_id: int, active_id: int, start: int = 0, thread_id: int | None = None
     ) -> None:
@@ -404,19 +374,16 @@ class ChatEngine:
             chat_id, "Your chats (tap to switch):", choices, **self._thread_kw(thread_id)
         )
 
-
     async def _cmd_chats(self, msg: Message, conv: Conversation | None) -> None:
         if self._topics_on():
             await self._list_topic_chats(msg, conv.id if conv else None)
             return
         await self._show_chats(msg.chat_id, conv.id, thread_id=msg.thread_id)
 
-
     async def _switch_to(self, chat_id: int, conv: Conversation) -> None:
         self.store.set_active(conv.id)
         count = self.store.message_count(conv.id)
         await self.channel.send(chat_id, f"Switched to: {conv.name}\n{count} messages · {conv.model}")
-
 
     async def _cmd_switch(self, msg: Message, conv: Conversation | None) -> None:
         target = find_conversation(msg.args, self._listed())
@@ -438,7 +405,6 @@ class ChatEngine:
             return
         await self._switch_to(msg.chat_id, target)
 
-
     async def _cmd_rename(self, msg: Message, conv: Conversation) -> None:
         number, name = parse_rename(msg.args)
         if number is None:
@@ -449,10 +415,10 @@ class ChatEngine:
                 raise ConversationError(f"There's no chat number {number}. See /chats.")
             target = convs[number - 1]
         self.store.rename_conversation(target.id, name)
+        await self._sync_topic_name(target.id, name)
         await self.channel.send(
             msg.chat_id, f"Renamed \"{target.name}\" to \"{name}\".", **self._where(msg)
         )
-
 
     async def _cmd_reset(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()
@@ -461,13 +427,10 @@ class ChatEngine:
             msg.chat_id, f"Done. \"{conv.name}\" is now empty.", **self._where(msg)
         )
 
-
     # ---------- delete ----------
-
 
     async def _cmd_forget(self, msg: Message, conv: Conversation | None) -> None:
         words = msg.args.lower().split()
-
 
         if words in (["confirm"], ["all", "confirm"]):
             pending = self._confirmations.take(
@@ -478,7 +441,6 @@ class ChatEngine:
             else:
                 await self._delete(msg.chat_id, pending)
             return
-
 
         topic_mode = self._topics_on()
         if not words:
@@ -496,7 +458,6 @@ class ChatEngine:
         else:
             raise ConversationError("Use /forget or /forget all")
 
-
         pending = self._confirmations.ask(msg.chat_id, target, time.monotonic())
         await self.channel.send_choices(
             msg.chat_id,
@@ -504,7 +465,6 @@ class ChatEngine:
             [("Delete", f"confirm:{pending.token}"), ("Cancel", f"cancel:{pending.token}")],
             **self._where(msg),
         )
-
 
     async def _remove_topic(self, link) -> bool:
         """Topic mode: delete the Telegram topic for a chat. Returns False if Telegram refused.
@@ -516,6 +476,18 @@ class ChatEngine:
             log.exception("Could not delete topic %d", link.message_thread_id)
             return False
 
+    async def _sync_topic_name(self, conv_id: int, name: str) -> None:
+        """Topic mode: give the chat's Telegram topic the same name as the chat.
+        Never raises: a failed rename must not break the chat."""
+        if not self._topics_on():
+            return
+        link = self.store.get_topic(conv_id)
+        if link is None:
+            return
+        try:
+            await self.channel.rename_topic(link.chat_id, link.message_thread_id, name)
+        except Exception:
+            log.exception("Could not rename topic %d", link.message_thread_id)
 
     async def _delete(self, chat_id: int, pending: Pending) -> None:
         await self.titles.stop()
@@ -540,12 +512,10 @@ class ChatEngine:
             await self.channel.send(chat_id, text)
             return
 
-
         conv = self.store.get_conversation(pending.conversation_id)
         if conv is None:
             await self.channel.send(chat_id, "⚠️ That chat no longer exists.")
             return
-
 
         topic_ok = True
         if self._topics_on():
@@ -561,9 +531,7 @@ class ChatEngine:
             text = f"Deleted \"{conv.name}\". You are now in \"{now_active.name}\"."
         await self.channel.send(chat_id, text)
 
-
     # ---------- info and models ----------
-
 
     async def _cmd_usage(self, msg: Message, conv: Conversation) -> None:
         await self._update_ctx(conv.model)
@@ -585,7 +553,6 @@ class ChatEngine:
             **self._where(msg),
         )
 
-
     async def _cmd_models(self, msg: Message, conv: Conversation | None) -> None:
         models = await self.llm.list_models()
         if not models:
@@ -606,7 +573,6 @@ class ChatEngine:
             **self._where(msg),
         )
 
-
     async def _cmd_use(self, msg: Message, conv: Conversation) -> None:
         name = msg.args.strip()
         if not name:
@@ -614,7 +580,6 @@ class ChatEngine:
                 msg.chat_id, f"Current model: {conv.model}\nUsage: /use <model>", **self._where(msg)
             )
             return
-
 
         installed = {m["name"] for m in await self.llm.list_models()}
         if name not in installed and f"{name}:latest" in installed:
@@ -627,14 +592,11 @@ class ChatEngine:
             )
             return
 
-
         self.store.set_model(conv.id, name)
         log.info("Model for conversation %d set to %s", conv.id, name)
         await self.channel.send(msg.chat_id, f"This chat now uses {name}.", **self._where(msg))
 
-
     # ---------- Hugging Face: search and pull ----------
-
 
     async def _cmd_search(self, msg: Message, conv: Conversation | None) -> None:
         query = " ".join(msg.args.split())
@@ -647,7 +609,6 @@ class ChatEngine:
             await self.channel.send(msg.chat_id, f"⚠️ {e}", **self._where(msg))
             return
         await self.channel.send(msg.chat_id, hub.format_results(results), **self._where(msg))
-
 
     async def _cmd_pull(self, msg: Message, conv: Conversation | None) -> None:
         target = msg.args.strip()
@@ -663,7 +624,6 @@ class ChatEngine:
                 **where,
             )
             return
-
 
         self._pulling = True
         try:
@@ -681,19 +641,16 @@ class ChatEngine:
             self._pulling = False
             raise
 
-
         # The download continues in the background; chats keep working meanwhile.
         self._pull_task = asyncio.create_task(
             self._run_pull(msg.chat_id, plan, progress_id, where)
         )
-
 
     async def _run_pull(
         self, chat_id: int, plan: pulling.Plan, progress_id: int, where: dict | None = None
     ) -> None:
         extra = where or {}
         loop = asyncio.get_running_loop()
-
 
         def on_progress(percent: int) -> None:
             # Called from the download thread, so hand the edit back to the event loop.
@@ -706,7 +663,6 @@ class ChatEngine:
                 ),
                 loop,
             )
-
 
         try:
             await asyncio.to_thread(pulling.pull_model, plan.ollama_name, on_progress)
@@ -729,9 +685,7 @@ class ChatEngine:
         finally:
             self._pulling = False
 
-
     # ---------- chat ----------
-
 
     async def _update_ctx(self, model: str) -> None:
         if self._ctx_model == model:
@@ -753,7 +707,6 @@ class ChatEngine:
             self.num_ctx, model, size / 1e9, ram / 1e9,
         )
 
-
     def _footer(self, conv: Conversation, stats, usage: Usage) -> str:
         total = self.store.get_lifetime_usage()
         return (
@@ -762,13 +715,11 @@ class ChatEngine:
             f"ctx {usage.last_context:,}/{self.num_ctx:,}"
         )
 
-
     async def _safe_edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:
         try:
             await self.channel.edit(chat_id, message_id, text, footer)
         except Exception as e:  # a failed mid-stream edit is not worth crashing for
             log.debug("Edit skipped: %s", e)
-
 
     async def _recall(self, conv: Conversation, question: str) -> str | None:
         """Older messages that match the new question, ready for the prompt.
@@ -787,13 +738,11 @@ class ChatEngine:
         log.info("Added %d older messages to the prompt", len(found))
         return recall.format_recall(found)
 
-
     def _start_indexing(self, conv_id: int, model: str) -> None:
         """Embed the new messages in a background thread, after the reply is sent."""
         task = asyncio.create_task(asyncio.to_thread(self._index_worker, conv_id, model))
         self._index_tasks.add(task)
         task.add_done_callback(self._index_tasks.discard)
-
 
     def _index_worker(self, conv_id: int, model: str) -> None:
         # Runs in a worker thread. SQLite connections can't be shared between threads,
@@ -807,20 +756,17 @@ class ChatEngine:
             except Exception:
                 log.exception("Indexing failed; it will be tried again after the next reply")
 
-
     async def _reply(self, msg: Message, conv: Conversation) -> None:
         await self.titles.stop()  # your message always wins over a title
         await self._update_ctx(conv.model)
         chat_id = msg.chat_id
         where = self._where(msg)
 
-
         # Fold old messages into the summary first, if the chat is nearly full.
         await self.channel.typing(chat_id, **where)
         warning = await self.summarizer.fold_if_full(conv, self.num_ctx, SYSTEM_PROMPT, msg.text)
         if warning:
             await self.channel.send(chat_id, f"⚠️ {warning}", **where)
-
 
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         summary = self.store.get_summary(conv.id)
@@ -834,7 +780,6 @@ class ChatEngine:
             messages.append({"role": "system", "content": recalled})
         messages += self.store.get_active_messages(conv.id)
         messages.append({"role": "user", "content": msg.text})
-
 
         await self.channel.typing(chat_id, **where)
         sent_id = None
@@ -860,18 +805,15 @@ class ChatEngine:
             await self.channel.send(chat_id, f"⚠️ {e}", **where)
             return
 
-
         if not text.strip():
             await self.channel.send(
                 chat_id, "⚠️ The model returned an empty reply. Try again.", **where
             )
             return
 
-
         # Save the exchange only after a successful reply.
         self.store.add_message(conv.id, "user", msg.text)
         self.store.add_message(conv.id, "assistant", text)
-
 
         footer = ""
         if stats:
@@ -887,7 +829,6 @@ class ChatEngine:
                 conv.id, conv.model, stats.prompt_tokens, stats.reply_tokens,
             )
 
-
         # The footer goes on the last part of the reply.
         parts = [text[i : i + TG_LIMIT] for i in range(0, len(text), TG_LIMIT)]
         if len(parts) == 1:
@@ -897,7 +838,6 @@ class ChatEngine:
             for extra in parts[1:-1]:
                 await self.channel.send(chat_id, extra, **where)
             await self.channel.send(chat_id, parts[-1], footer, **where)
-
 
         self._start_indexing(conv.id, conv.model)  # background: new messages get vectors
         self.titles.start(conv.id, self.num_ctx)  # runs after the reply is sent

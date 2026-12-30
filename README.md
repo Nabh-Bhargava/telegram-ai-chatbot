@@ -4,6 +4,16 @@ Chat with an AI model that runs on your own laptop, through a Telegram bot.
 The model runs on your machine through Ollama. Telegram only carries messages
 between your phone and your laptop.
 
+## Screenshots
+
+![Topic list in the sidebar](docs/topics.png)
+
+![The /help command](docs/help.png)
+
+![A reply with its footer](docs/reply.png)
+
+![The /chats command](docs/chats.png)
+
 ## Architecture
 
 ```text

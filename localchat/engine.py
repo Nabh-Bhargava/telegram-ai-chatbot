@@ -3,8 +3,6 @@ import logging
 import threading
 import time
 from pathlib import Path
-
-
 from . import hub, passkeys, pulling, recall, topics
 from .channels.base import Channel, Message
 from .config import Config
@@ -17,20 +15,22 @@ from .owner import Owner, OwnerInfo
 from .storage import Conversation, Storage, Usage
 from .summary import Summarizer
 from .titles import TitleNamer
+from .topic_errors import TopicGone
 from .vector_index import index_pending
 
-
 log = logging.getLogger(__name__)
-
 
 SYSTEM_PROMPT = "You are a helpful assistant. Keep answers clear and concise."
 EDIT_INTERVAL = 1.5  # seconds between edits while streaming
 TG_LIMIT = 3500  # Telegram allows 4096 characters per message; the rest is room for the footer
 CHATS_PER_PAGE = 20  # only how many buttons are shown at once, not a limit on chats
+FALLBACK_AFTER = 3  # failed topic recoveries in a row before topic mode is switched off
 EXPIRED = "That confirmation expired or was already used. Send /forget or /forget all again."
 PRIVATE_TEXT = "This bot is private. Send /start followed by your passkey."
+
 # Commands that also work outside a topic (in the main chat, or in an empty topic).
 GLOBAL_COMMANDS = {"start", "help", "search", "pull", "models", "chats", "switch"}
+
 GENERAL_HINT = (
     "Chats live in topics. Open a topic to talk to the AI. "
     "Commands like /help, /search and /pull work here."
@@ -42,6 +42,12 @@ TOPIC_FAILED = (
 )
 TOPIC_DELETE_FAILED = (
     "\n⚠️ I couldn't delete its topic in Telegram. You can delete that topic by hand."
+)
+TOPIC_FALLBACK = (
+    "⚠️ Topics are now off until the bot restarts. Telegram failed to make a topic "
+    f"{FALLBACK_AFTER} times in a row, so messages now go to your active chat in the main chat. "
+    "Check that Threaded Mode is on in BotFather (Bot Settings, Threads Settings), "
+    "then restart the bot."
 )
 HELP_TEXT = (
     "Chats:\n"
@@ -69,6 +75,20 @@ def short(name: str, limit: int = 30) -> str:
     return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
 
 
+def _moved(msg: Message, thread_id: int) -> Message:
+    """The same message, pointed at a different topic."""
+    return Message(
+        user_id=msg.user_id,
+        chat_id=msg.chat_id,
+        text=msg.text,
+        is_command=msg.is_command,
+        command=msg.command,
+        args=msg.args,
+        button=msg.button,
+        thread_id=thread_id,
+    )
+
+
 class ChatEngine:
     def __init__(
         self,
@@ -93,10 +113,12 @@ class ChatEngine:
         self._pull_task = None
         self._index_lock = threading.Lock()  # one indexing run at a time
         self._index_tasks: set = set()  # keeps background tasks from being dropped
+        # Topic recovery: failures in a row, and whether topic mode was switched off.
+        self._topic_streak = 0
+        self._flat_fallback = False
         # When a title is saved, the chat's Telegram topic gets the same name.
         self.titles = TitleNamer(llm, store, on_named=self._sync_topic_name)
         self.summarizer = Summarizer(llm, store)
-
         # Owner lock state. public_key is None in normal use (loaded when needed).
         self.owner = owner or Owner()
         self._owner_info: OwnerInfo | None = self.owner.load()
@@ -114,11 +136,16 @@ class ChatEngine:
         if msg.user_id != self._owner_info.user_id:
             log.warning("Ignored a message from user id %d (not the owner)", msg.user_id)
             return
-
         # The chat is decided once here, then passed on explicitly. None means no chat
         # (topic mode only: the main chat, or an empty topic not linked to a chat yet).
         conv = self._current_conversation(msg)
+        try:
+            await self._dispatch(msg, conv)
+        except TopicGone:
+            await self._retry_in_new_topic(msg, conv)
 
+    async def _dispatch(self, msg: Message, conv: Conversation | None) -> None:
+        """Send one message to the right handler. Used for the first try and for a retry."""
         if msg.button:
             await self._button(msg, conv)
         elif msg.is_command:
@@ -134,7 +161,10 @@ class ChatEngine:
             await self._reply(msg, conv)
 
     def _topics_on(self) -> bool:
-        """True when this bot is running in topic mode (decided at startup by the channel)."""
+        """True when this bot is running in topic mode (decided at startup by the channel,
+        and switched off for the rest of the run after repeated topic failures)."""
+        if self._flat_fallback:
+            return False
         return bool(getattr(self.channel, "topics_enabled", False))
 
     def _current_conversation(self, msg: Message) -> Conversation | None:
@@ -163,6 +193,73 @@ class ChatEngine:
     async def _no_chat(self, msg: Message, text: str) -> None:
         await self.channel.send(msg.chat_id, text, **self._where(msg))
 
+    # ---------- topic recovery ----------
+
+    def _mark_stale(self, conv_id: int) -> None:
+        """Record that a chat's topic is missing. /chats shows this."""
+        link = self.store.get_topic(conv_id)
+        fails = (link.fail_count if link else 0) + 1
+        self.store.set_topic_state(conv_id, stale=True, fail_count=fails)
+
+    async def _recover_topic(self, chat_id: int, conv: Conversation) -> int | None:
+        """Topic mode: the chat's topic is gone. Make a new one with the chat's name and
+        point the chat at it. Returns the new topic id, or None if Telegram refused."""
+        self._mark_stale(conv.id)
+        log.warning("The topic for chat %d is gone. Making a new one.", conv.id)
+        try:
+            thread_id = await self.channel.create_topic(chat_id, conv.name)
+        except Exception:
+            log.exception("Could not make a new topic for chat %d", conv.id)
+            self._topic_streak += 1
+            if self._topic_streak >= FALLBACK_AFTER and not self._flat_fallback:
+                self._flat_fallback = True
+                log.warning(
+                    "Topic mode is off until restart: %d topic failures in a row",
+                    self._topic_streak,
+                )
+                await self.channel.send(chat_id, TOPIC_FALLBACK)
+            return None
+        self._topic_streak = 0
+        self.store.relink_topic(conv.id, thread_id)
+        log.info("Chat %d now uses new topic %d", conv.id, thread_id)
+        await self.channel.send(
+            chat_id, f"The topic for \"{conv.name}\" was missing, so I made a new one."
+        )
+        return thread_id
+
+    async def _retry_in_new_topic(self, msg: Message, conv: Conversation | None) -> None:
+        """A message reached a topic that is gone. Make a new topic, then answer there."""
+        if conv is None:
+            log.warning("A message reached a topic that no longer exists, and has no chat")
+            return
+        thread_id = await self._recover_topic(msg.chat_id, conv)
+        if thread_id is None:
+            await self.channel.send(
+                msg.chat_id,
+                f"⚠️ The topic for \"{conv.name}\" is gone, and I couldn't make a new one. "
+                "Check that Threaded Mode is on in BotFather. Use /chats to see which "
+                "chats need a topic.",
+            )
+            return
+        try:
+            await self._dispatch(_moved(msg, thread_id), conv)
+        except TopicGone:
+            log.warning("The new topic for chat %d is also missing; giving up", conv.id)
+
+    async def _topic_ready(self, chat_id: int, conv: Conversation) -> bool:
+        """Topic mode: check that the chat's topic still exists, and make a new one if not.
+        The check is a typing action, which the user does not see as a message."""
+        link = self.store.get_topic(conv.id)
+        if link is None:
+            return False
+        try:
+            await self.channel.typing(chat_id, thread_id=link.message_thread_id)
+        except TopicGone:
+            return await self._recover_topic(chat_id, conv) is not None
+        if link.stale:
+            self.store.set_topic_state(conv.id, stale=False, fail_count=0)
+        return True
+
     # ---------- owner claim (passkeys) ----------
 
     async def _claim(self, msg: Message) -> None:
@@ -170,7 +267,6 @@ class ChatEngine:
         if not passkey:
             await self.channel.send(msg.chat_id, PRIVATE_TEXT)
             return
-
         public_key = self._public_key or passkeys.load_public_key()
         try:
             label = passkeys.verify_passkey(passkey, public_key)
@@ -179,7 +275,6 @@ class ChatEngine:
             log.warning("Rejected a passkey from user id %d", msg.user_id)
             await self.channel.send(msg.chat_id, f"⚠️ {e} Check it and send /start <passkey> again.")
             return
-
         self._owner_info = OwnerInfo(user_id=msg.user_id, label=label)
         self.owner.save(self._owner_info)
         log.info("Owner claimed by %s (user id %d)", label, msg.user_id)
@@ -237,7 +332,6 @@ class ChatEngine:
         if conv is None and action not in ("confirm", "cancel"):
             await self._no_chat(msg, CHAT_ONLY)
             return
-
         if action == "switch":
             target = self.store.get_conversation(int(value))
             if target is None:
@@ -348,8 +442,12 @@ class ChatEngine:
         lines = []
         for number, conv in enumerate(convs, start=1):
             mark = "▶ " if conv.id == active_id else ""
-            url = self._topic_url(links[conv.id]) or "open its topic in your sidebar"
-            lines.append(f"{number}. {mark}{conv.name}: {url}")
+            link = links[conv.id]
+            if link.stale:
+                state = f"topic missing, send /switch {number} to fix it"
+            else:
+                state = self._topic_url(link) or "open its topic in your sidebar"
+            lines.append(f"{number}. {mark}{conv.name}: {state}")
         await self.channel.send(
             msg.chat_id,
             "Your chats (tap a link to open its topic):\n\n" + "\n".join(lines),
@@ -398,6 +496,16 @@ class ChatEngine:
                     **self._where(msg),
                 )
                 return
+            # Check the topic is still there (and fix it if not) before sending the link.
+            if not await self._topic_ready(msg.chat_id, target):
+                await self.channel.send(
+                    msg.chat_id,
+                    f"I couldn't open a topic for \"{target.name}\". Check that Threaded Mode "
+                    "is on in BotFather, then try again.",
+                    **self._where(msg),
+                )
+                return
+            link = self.store.get_topic(target.id)
             url = self._topic_url(link) or f"open the topic named \"{target.name}\" in your sidebar"
             await self.channel.send(
                 msg.chat_id, f"Open \"{target.name}\" here: {url}", **self._where(msg)
@@ -431,7 +539,6 @@ class ChatEngine:
 
     async def _cmd_forget(self, msg: Message, conv: Conversation | None) -> None:
         words = msg.args.lower().split()
-
         if words in (["confirm"], ["all", "confirm"]):
             pending = self._confirmations.take(
                 msg.chat_id, time.monotonic(), is_all=words[0] == "all"
@@ -441,7 +548,6 @@ class ChatEngine:
             else:
                 await self._delete(msg.chat_id, pending)
             return
-
         topic_mode = self._topics_on()
         if not words:
             target = conv.id
@@ -457,7 +563,6 @@ class ChatEngine:
                 warning = "Permanently delete ALL chats, summaries and usage totals?"
         else:
             raise ConversationError("Use /forget or /forget all")
-
         pending = self._confirmations.ask(msg.chat_id, target, time.monotonic())
         await self.channel.send_choices(
             msg.chat_id,
@@ -511,12 +616,10 @@ class ChatEngine:
                 )
             await self.channel.send(chat_id, text)
             return
-
         conv = self.store.get_conversation(pending.conversation_id)
         if conv is None:
             await self.channel.send(chat_id, "⚠️ That chat no longer exists.")
             return
-
         topic_ok = True
         if self._topics_on():
             link = self.store.get_topic(conv.id)
@@ -580,7 +683,6 @@ class ChatEngine:
                 msg.chat_id, f"Current model: {conv.model}\nUsage: /use <model>", **self._where(msg)
             )
             return
-
         installed = {m["name"] for m in await self.llm.list_models()}
         if name not in installed and f"{name}:latest" in installed:
             name = f"{name}:latest"
@@ -591,7 +693,6 @@ class ChatEngine:
                 **self._where(msg),
             )
             return
-
         self.store.set_model(conv.id, name)
         log.info("Model for conversation %d set to %s", conv.id, name)
         await self.channel.send(msg.chat_id, f"This chat now uses {name}.", **self._where(msg))
@@ -624,7 +725,6 @@ class ChatEngine:
                 **where,
             )
             return
-
         self._pulling = True
         try:
             plan = await asyncio.to_thread(pulling.plan_download, target, get_total_ram())
@@ -640,7 +740,6 @@ class ChatEngine:
         except BaseException:
             self._pulling = False
             raise
-
         # The download continues in the background; chats keep working meanwhile.
         self._pull_task = asyncio.create_task(
             self._run_pull(msg.chat_id, plan, progress_id, where)
@@ -761,13 +860,11 @@ class ChatEngine:
         await self._update_ctx(conv.model)
         chat_id = msg.chat_id
         where = self._where(msg)
-
         # Fold old messages into the summary first, if the chat is nearly full.
         await self.channel.typing(chat_id, **where)
         warning = await self.summarizer.fold_if_full(conv, self.num_ctx, SYSTEM_PROMPT, msg.text)
         if warning:
             await self.channel.send(chat_id, f"⚠️ {warning}", **where)
-
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         summary = self.store.get_summary(conv.id)
         if summary:
@@ -780,7 +877,6 @@ class ChatEngine:
             messages.append({"role": "system", "content": recalled})
         messages += self.store.get_active_messages(conv.id)
         messages.append({"role": "user", "content": msg.text})
-
         await self.channel.typing(chat_id, **where)
         sent_id = None
         text = ""
@@ -804,17 +900,14 @@ class ChatEngine:
             # nothing was saved, so the failed question is simply not in the history
             await self.channel.send(chat_id, f"⚠️ {e}", **where)
             return
-
         if not text.strip():
             await self.channel.send(
                 chat_id, "⚠️ The model returned an empty reply. Try again.", **where
             )
             return
-
         # Save the exchange only after a successful reply.
         self.store.add_message(conv.id, "user", msg.text)
         self.store.add_message(conv.id, "assistant", text)
-
         footer = ""
         if stats:
             usage = self.store.record_usage(
@@ -828,16 +921,29 @@ class ChatEngine:
                 "Reply done: conversation=%d model=%s prompt_tokens=%d reply_tokens=%d",
                 conv.id, conv.model, stats.prompt_tokens, stats.reply_tokens,
             )
-
         # The footer goes on the last part of the reply.
         parts = [text[i : i + TG_LIMIT] for i in range(0, len(text), TG_LIMIT)]
         if len(parts) == 1:
             await self._safe_edit(chat_id, sent_id, parts[0], footer)
         else:
             await self._safe_edit(chat_id, sent_id, parts[0])
-            for extra in parts[1:-1]:
-                await self.channel.send(chat_id, extra, **where)
-            await self.channel.send(chat_id, parts[-1], footer, **where)
-
+            sent_parts = 1
+            try:
+                for extra in parts[1:-1]:
+                    await self.channel.send(chat_id, extra, **where)
+                    sent_parts += 1
+                await self.channel.send(chat_id, parts[-1], footer, **where)
+            except TopicGone:
+                # The exchange is already saved, so the reply must not run again.
+                # Send the rest to the main chat instead.
+                log.warning("The topic went missing during a long reply; sending the rest to the main chat")
+                self._mark_stale(conv.id)
+                rest = "".join(parts[sent_parts:])
+                await self.channel.send(
+                    chat_id,
+                    "The topic for this chat went missing during the reply. The rest is here:\n\n"
+                    + rest,
+                    footer,
+                )
         self._start_indexing(conv.id, conv.model)  # background: new messages get vectors
         self.titles.start(conv.id, self.num_ctx)  # runs after the reply is sent

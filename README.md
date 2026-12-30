@@ -4,6 +4,58 @@ Chat with an AI model that runs on your own laptop, through a Telegram bot.
 The model runs on your machine through Ollama. Telegram only carries messages
 between your phone and your laptop.
 
+## Architecture
+
+```text
+ Your phone                 Telegram servers             Your laptop
++-----------+   messages   +----------------+   polling   +-------------------------+
+| Telegram  | <----------> |  Bot API       | <---------> | localchat (Python bot)  |
+| app       |              |  (topics too)  |             |  - channel: Telegram    |
++-----------+              +----------------+             |  - engine: commands,    |
+                                                          |    routing, memory      |
+                                                          |  - SQLite: data/chat.db |
+                                                          +-----------+-------------+
+                                                                      |
+                                                                      v
+                                                          +-------------------------+
+                                                          | Ollama (on your laptop) |
+                                                          |  - chat model           |
+                                                          |  - nomic-embed-text     |
+                                                          +-------------------------+
+```
+
+The bot asks Telegram for new messages (long polling), so your laptop never needs
+a public address or an open port. Nothing is sent to an AI company: the model
+runs locally through Ollama.
+
+## How it works
+
+- **Chats and topics.** Each chat has its own history. In topic mode, each chat
+  also has its own Telegram topic in the sidebar.
+- **Memory.** When a chat nears the model's context size, older messages are
+  summarised. Messages are also turned into vectors, so older messages that match
+  a new question are found and added to the prompt. Nothing expires.
+- **Private by design.** Only the owner can use the bot. Access uses signed
+  passkeys: the bot checks each passkey against a public key in this project, so
+  it can't be forged without the private key, which stays with the project owner.
+- **Safe deletes.** `/reset`, `/forget` and `/forget all` ask for confirmation
+  with buttons that expire after 60 seconds.
+- **Self-repairing topics.** If you delete a chat's topic in Telegram, the bot
+  makes a new one with the same name the next time it needs it.
+
+## Speed
+
+Measured on a Lenovo IdeaPad 5 (11th-gen Intel i5, 8 GB RAM, CPU only, no
+graphics card), with the `llama3.2:3b` model through Ollama:
+
+| Run | Prompt tokens | Reply tokens | Speed |
+|---|---|---|---|
+| Terminal | 31 | 406 | 16.02 tokens/s |
+| Through the bot's script | 30 | 468 | 14.75 tokens/s |
+
+Your speed depends on your hardware. More RAM lets you use a larger context,
+and a faster processor gives more tokens per second.
+
 ## What you need
 
 - Windows 10 or 11, with 8 GB of RAM or more
@@ -27,7 +79,8 @@ To stop the bot, click the start.bat window and press `Ctrl+C`.
 
 ## Topics (one chat per topic)
 
-Each chat can have its own topic, listed in the Telegram sidebar, like ChatGPT or Gemini. To use topics, turn on two settings for your bot in BotFather:
+Each chat can have its own topic, listed in the Telegram sidebar, like ChatGPT or
+Gemini. To use topics, turn on two settings for your bot in BotFather:
 
 1. Send `/mybots` to @BotFather and choose your bot.
 2. Open **Bot Settings**, then **Threads Settings**.
@@ -47,24 +100,35 @@ The `TOPICS_MODE` setting in `.env` controls this:
 | `on` | Topics are on. The bot warns you if Threaded Mode is off. |
 | `off` | Topics are off. Every message goes to the active chat, as before topics existed. |
 
-Do not set `TOPICS_MODE=off` while Threaded Mode is on in BotFather. The bot would ignore the topics you have open and answer from one active chat, which is confusing. Keep the default, `auto`.
+Do not set `TOPICS_MODE=off` while Threaded Mode is on in BotFather. The bot would
+ignore the topics you have open and answer from one active chat, which is
+confusing. Keep the default, `auto`.
 
 ### Starting a chat
 
 - Send `/new Name` in the main chat. The bot creates a topic with that name.
-- Tap **New Thread** in Telegram to make an empty topic, then type in it. The bot starts a chat there, named after its first reply.
+- Tap **New Thread** in Telegram to make an empty topic, then type in it. The bot
+  starts a chat there, named after its first reply.
 - Inside an empty topic, send `/new Name` to name it.
 
 ### Known limits
 
-- `/forget all` deletes every topic the bot knows about. A topic made with New Thread and never typed in is unknown to the bot, so delete those by hand.
-- If you delete a chat's topic by hand, the bot makes a new one with the same name the next time you use that chat, for example with `/switch`. If it can't, `/chats` shows "topic missing" for that chat.
-- If Telegram refuses to create topics three times in a row, topic mode turns off until you restart the bot. The bot tells you when this happens.
-- Messages sent while the bot is off are held by Telegram for up to 24 hours. The bot answers them when it starts again.
+- `/forget all` deletes every topic the bot knows about. A topic made with New
+  Thread and never typed in is unknown to the bot, so delete those by hand.
+- If you delete a chat's topic by hand, the bot makes a new one with the same
+  name the next time you use that chat, for example with `/switch`. If it can't,
+  `/chats` shows "topic missing" for that chat.
+- If Telegram refuses to create topics three times in a row, topic mode turns off
+  until you restart the bot. The bot tells you when this happens.
+- Messages sent while the bot is off are held by Telegram for up to 24 hours. The
+  bot answers them when it starts again.
 
 ## Passkeys
 
-The bot only answers its owner. The first valid passkey used with `/start` makes that person the owner, and the bot ignores everyone else after that. Your passkey is a private line of text, so don't post it or share it. Use it right away, because whoever uses it first becomes the owner.
+The bot only answers its owner. The first valid passkey used with `/start` makes
+that person the owner, and the bot ignores everyone else after that. Your passkey
+is a private line of text, so don't post it or share it. Use it right away,
+because whoever uses it first becomes the owner.
 
 ## Commands
 
@@ -86,7 +150,11 @@ The bot only answers its owner. The first valid passkey used with `/start` makes
 
 ## Models and memory
 
-The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses any model larger than half your RAM, and it refuses if your disk doesn't have room. When a chat gets close to the model's context size, older messages are summarised automatically, so the bot keeps the thread of the conversation. Older messages that match a new question are also searched and added to the prompt.
+The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses
+any model larger than half your RAM, and it refuses if your disk doesn't have
+room. When a chat gets close to the model's context size, older messages are
+summarised automatically, so the bot keeps the thread of the conversation. Older
+messages that match a new question are also searched and added to the prompt.
 
 ## Troubleshooting
 
@@ -111,6 +179,12 @@ The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses
 
 ## Project status
 
-Working: multiple chats, topic mode (one topic per chat, with recovery when a topic is deleted by hand), summaries of older messages, and memory that searches older messages.
+Working: multiple chats, topic mode (one topic per chat, with recovery when a topic
+is deleted by hand), summaries of older messages, memory that searches older
+messages, signed passkeys, and automatic chat names.
 
-Still to come: screenshots, an architecture diagram and a speed table.
+Still to come: screenshots and a short demo.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

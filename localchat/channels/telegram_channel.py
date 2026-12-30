@@ -12,12 +12,11 @@ from telegram.ext import (
     filters,
 )
 
+from ..topic_errors import TopicGone
 from ..topics import topics_active
 from .base import Channel, Handler, Message
 
-
 log = logging.getLogger(__name__)
-
 
 TOPIC_NAME_LIMIT = 128  # Telegram's maximum topic name length
 
@@ -27,11 +26,17 @@ def _thread_kwargs(thread_id: int | None) -> dict:
     return {} if thread_id is None else {"message_thread_id": thread_id}
 
 
+def _is_gone(err: BadRequest, thread_id: int | None) -> bool:
+    """True when Telegram says the topic a message was sent to no longer exists."""
+    text = str(err).lower()
+    return thread_id is not None and "thread" in text and "not found" in text
+
+
 class TelegramChannel(Channel):
     def __init__(self, token: str, topics_mode: str = "auto"):
         self.topics_mode = topics_mode
         self.topics_enabled = False  # decided at startup, see _after_start
-        self.bot_username: str | None = None  # used for topic links later
+        self.bot_username: str | None = None  # used for topic links
         self._app = Application.builder().token(token).post_init(self._after_start).build()
 
     async def _after_start(self, app: Application) -> None:
@@ -109,14 +114,24 @@ class TelegramChannel(Channel):
         # Escape the model's text so characters like < and & can't break the formatting
         return f"{html.escape(text)}\n\n<i>{html.escape(footer)}</i>"
 
-    async def send(self, chat_id: int, text: str, footer: str = "", thread_id: int | None = None) -> int:
+    async def send(
+        self, chat_id: int, text: str, footer: str = "", thread_id: int | None = None
+    ) -> int:
         extra = _thread_kwargs(thread_id)
-        if footer:
-            sent = await self._app.bot.send_message(
-                chat_id=chat_id, text=self._html(text, footer), parse_mode=ParseMode.HTML, **extra
-            )
-        else:
-            sent = await self._app.bot.send_message(chat_id=chat_id, text=text, **extra)
+        try:
+            if footer:
+                sent = await self._app.bot.send_message(
+                    chat_id=chat_id,
+                    text=self._html(text, footer),
+                    parse_mode=ParseMode.HTML,
+                    **extra,
+                )
+            else:
+                sent = await self._app.bot.send_message(chat_id=chat_id, text=text, **extra)
+        except BadRequest as e:
+            if _is_gone(e, thread_id):
+                raise TopicGone(thread_id) from e
+            raise
         return sent.message_id
 
     async def send_choices(
@@ -125,9 +140,14 @@ class TelegramChannel(Channel):
         keyboard = InlineKeyboardMarkup(
             [[InlineKeyboardButton(label, callback_data=data)] for label, data in choices]
         )
-        sent = await self._app.bot.send_message(
-            chat_id=chat_id, text=text, reply_markup=keyboard, **_thread_kwargs(thread_id)
-        )
+        try:
+            sent = await self._app.bot.send_message(
+                chat_id=chat_id, text=text, reply_markup=keyboard, **_thread_kwargs(thread_id)
+            )
+        except BadRequest as e:
+            if _is_gone(e, thread_id):
+                raise TopicGone(thread_id) from e
+            raise
         return sent.message_id
 
     async def edit(self, chat_id: int, message_id: int, text: str, footer: str = "") -> None:
@@ -149,9 +169,14 @@ class TelegramChannel(Channel):
                 raise
 
     async def typing(self, chat_id: int, thread_id: int | None = None) -> None:
-        await self._app.bot.send_chat_action(
-            chat_id=chat_id, action=ChatAction.TYPING, **_thread_kwargs(thread_id)
-        )
+        try:
+            await self._app.bot.send_chat_action(
+                chat_id=chat_id, action=ChatAction.TYPING, **_thread_kwargs(thread_id)
+            )
+        except BadRequest as e:
+            if _is_gone(e, thread_id):
+                raise TopicGone(thread_id) from e
+            raise
 
     async def create_topic(self, chat_id: int, name: str) -> int:
         topic = await self._app.bot.create_forum_topic(

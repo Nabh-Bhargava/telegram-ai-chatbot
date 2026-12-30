@@ -16,7 +16,7 @@ between your phone and your laptop.
 ## Quick start
 
 1. Install Ollama, then open the Ollama app once so it runs in the background.
-2. Create your bot: in Telegram, message @BotFather, send `/newbot`, follow the steps, and copy the token it gives you.
+2. Create your bot: in Telegram, message @BotFather, send `/newbot`, follow the steps, and copy the token it gives you. Then turn on topics, as described in [Topics](#topics-one-chat-per-topic).
 3. Download this project and put it in a folder such as `C:\PROJECTS\telegram-ai-chatbot`. Use Code, then Download ZIP on GitHub, or `git clone`.
 4. Double-click **install.bat**. It checks Python and Ollama, downloads the default model (about 2 GB), and opens `.env` in Notepad. Paste your token after `TELEGRAM_BOT_TOKEN=`, save, and close Notepad.
 5. Double-click **start.bat** and keep the window open.
@@ -24,6 +24,43 @@ between your phone and your laptop.
 7. Send `/help` to see what you can do.
 
 To stop the bot, click the start.bat window and press `Ctrl+C`.
+
+## Topics (one chat per topic)
+
+Each chat can have its own topic, listed in the Telegram sidebar, like ChatGPT or Gemini. To use topics, turn on two settings for your bot in BotFather:
+
+1. Send `/mybots` to @BotFather and choose your bot.
+2. Open **Bot Settings**, then **Threads Settings**.
+3. Turn on **Threaded Mode** and **Sidebar Mode**.
+
+When the bot starts, its log shows whether topics are active:
+
+```
+Threaded Mode in BotFather: on. Topics active: yes
+```
+
+The `TOPICS_MODE` setting in `.env` controls this:
+
+| Value | What happens |
+|---|---|
+| `auto` (default) | Topics are on when Threaded Mode is on in BotFather, and off otherwise. |
+| `on` | Topics are on. The bot warns you if Threaded Mode is off. |
+| `off` | Topics are off. Every message goes to the active chat, as before topics existed. |
+
+Do not set `TOPICS_MODE=off` while Threaded Mode is on in BotFather. The bot would ignore the topics you have open and answer from one active chat, which is confusing. Keep the default, `auto`.
+
+### Starting a chat
+
+- Send `/new Name` in the main chat. The bot creates a topic with that name.
+- Tap **New Thread** in Telegram to make an empty topic, then type in it. The bot starts a chat there, named after its first reply.
+- Inside an empty topic, send `/new Name` to name it.
+
+### Known limits
+
+- `/forget all` deletes every topic the bot knows about. A topic made with New Thread and never typed in is unknown to the bot, so delete those by hand.
+- If you delete a chat's topic by hand, the bot makes a new one with the same name the next time you use that chat, for example with `/switch`. If it can't, `/chats` shows "topic missing" for that chat.
+- If Telegram refuses to create topics three times in a row, topic mode turns off until you restart the bot. The bot tells you when this happens.
+- Messages sent while the bot is off are held by Telegram for up to 24 hours. The bot answers them when it starts again.
 
 ## Passkeys
 
@@ -33,13 +70,13 @@ The bot only answers its owner. The first valid passkey used with `/start` makes
 
 | Command | What it does |
 |---|---|
-| `/new [name]` | Start a new chat |
-| `/chats` | List your chats, tap one to switch |
-| `/switch <number or name>` | Switch chat |
-| `/rename <name>` | Rename this chat |
+| `/new [name]` | Start a new chat (in topic mode, creates a topic for it) |
+| `/chats` | List your chats. In topic mode, each one is a link to its topic |
+| `/switch <number or name>` | Switch chat. In topic mode, sends you the link to its topic |
+| `/rename <name>` | Rename this chat (and its topic) |
 | `/reset` | Empty this chat (token totals are kept) |
-| `/forget` | Delete this chat (asks you to confirm) |
-| `/forget all` | Delete all chats and totals (asks you to confirm) |
+| `/forget` | Delete this chat and its topic (asks you to confirm) |
+| `/forget all` | Delete all chats, topics and totals (asks you to confirm) |
 | `/search <words>` | Search Hugging Face for models |
 | `/pull <owner/model>` | Download a model, after checking size, RAM and disk space |
 | `/models` | List installed models |
@@ -49,7 +86,7 @@ The bot only answers its owner. The first valid passkey used with `/start` makes
 
 ## Models and memory
 
-The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses any model larger than half your RAM, and it refuses if your disk doesn't have room. When a chat gets close to the model's context size, older messages are summarised automatically, so the bot keeps the thread of the conversation.
+The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses any model larger than half your RAM, and it refuses if your disk doesn't have room. When a chat gets close to the model's context size, older messages are summarised automatically, so the bot keeps the thread of the conversation. Older messages that match a new question are also searched and added to the prompt.
 
 ## Troubleshooting
 
@@ -61,6 +98,10 @@ The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses
 | The bot doesn't answer you | Check that you sent `/start <passkey>` successfully. Look in `logs\bot.log` for "Ignored" or "Rejected" lines. |
 | Telegram shows "Conflict" in the log | Two copies of the bot are running. Close one of the start.bat windows. |
 | start.bat closes straight away | Read `logs\bot.log` for the reason. |
+| No topics appear, or the log says "Topics active: no" | Turn on Threaded Mode and Sidebar Mode in BotFather (see Topics), then restart the bot. |
+| "I couldn't create a topic" | Check Threaded Mode in BotFather, then try again. |
+| `/chats` shows "topic missing" for a chat | Send `/switch <name>`. The bot makes a new topic for it. |
+| "Topics are now off until the bot restarts" | Check Threaded Mode in BotFather, then restart the bot. |
 
 ## Privacy
 
@@ -70,4 +111,6 @@ The default model is `llama3.2:3b`. It runs well on 8 GB of RAM. `/pull` refuses
 
 ## Project status
 
-Planned: one Telegram topic per chat, and memory that searches older messages.
+Working: multiple chats, topic mode (one topic per chat, with recovery when a topic is deleted by hand), summaries of older messages, and memory that searches older messages.
+
+Still to come: screenshots, an architecture diagram and a speed table.

@@ -125,10 +125,17 @@ confusing. Keep the default, `auto`.
 
 ## Passkeys
 
-The bot only answers its owner. The first valid passkey used with `/start` makes
-that person the owner, and the bot ignores everyone else after that. Your passkey
-is a private line of text, so don't post it or share it. Use it right away,
-because whoever uses it first becomes the owner.
+## Passkeys
+
+The bot only answers its owner. The first valid passkey used with `/start` makes that person the owner, and the bot ignores everyone else after that.
+
+To get a passkey, ask the person who shared this project with you. They will send you one privately.
+
+If you are the person sharing the project, make a passkey on your laptop with a label that has no spaces:
+
+    python scripts\make_passkey.py YourName
+
+Send it to your friend in a private message, not a group chat. A passkey is a private line of text, so don't post it publicly. Whoever uses it first becomes the owner, so it should be used right away.
 
 ## Commands
 

@@ -77,15 +77,18 @@ and a faster processor gives more tokens per second.
 
 ## Quick start
 
-1. Install Ollama, then open the Ollama app once so it runs in the background.
-2. Create your bot: in Telegram, message @BotFather, send `/newbot`, follow the steps, and copy the token it gives you. Then turn on topics, as described in [Topics](#topics-one-chat-per-topic).
-3. Download this project and put it in a folder such as `C:\PROJECTS\telegram-ai-chatbot`. Use Code, then Download ZIP on GitHub, or `git clone`.
-4. Double-click **install.bat**. It checks Python and Ollama, downloads the default model (about 2 GB), and opens `.env` in Notepad. Paste your token after `TELEGRAM_BOT_TOKEN=`, save, and close Notepad.
-5. Double-click **start.bat** and keep the window open.
-6. In Telegram, open your bot and send `/start` followed by your passkey, with one space between them. Then delete that message, so the passkey is not left in the chat.
-7. Send `/help` to see what you can do.
+You need Windows, Python 3.10 or newer, and Ollama. You also need a Telegram account.
 
-To stop the bot, click the start.bat window and press `Ctrl+C`.
+1. **Install Python** from python.org. On the first screen, tick **Add python.exe to PATH**.
+2. **Install Ollama** from ollama.com and open it once so it runs in the background.
+3. **Get the project.** Click the green **Code** button on this page and choose **Download ZIP**, then unzip it. Or, if you use Git, run `git clone https://github.com/Nabh-Bhargava/telegram-ai-chatbot.git`.
+4. **Make your own bot.** In Telegram, message **@BotFather**, send `/newbot`, follow the prompts, and copy the token it gives you. Keep the token private. See the Topics section below for the Threaded Mode settings.
+5. **Run `install.bat`** by double-clicking it. The first run downloads the packages and the AI model, which can take several minutes. Notepad opens for your token. Paste it after `TELEGRAM_BOT_TOKEN=`, press **Ctrl+S**, and close Notepad. Wait for "Setup complete."
+6. **Start the bot.** Double-click `start.bat` and leave its window open. Closing that window stops the bot.
+7. **Get a passkey** from the person who shared this project with you. In your bot's main chat (not a topic), send `/start` and the passkey on one line, with a space between them. Then delete that message. The first valid passkey makes you the owner.
+8. **Say hi.** Send any message to the bot to check it answers.
+
+If `install.bat` says "No module named pip," see Troubleshooting.
 
 ## Topics (one chat per topic)
 

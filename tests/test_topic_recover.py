@@ -12,7 +12,8 @@ MODEL = "llama3.2:3b"
 
 
 class FakeChannel:
-    """Pretends to be Telegram. Threads in `gone` are deleted topics."""
+    """Pretends to be Telegram. Threads in `gone` are deleted topics.
+    Like real Telegram, typing actions to a deleted topic are accepted silently."""
 
     def __init__(self):
         self.topics_enabled = True
@@ -32,6 +33,9 @@ class FakeChannel:
         return self.message_count
 
     async def typing(self, chat_id, thread_id=None):
+        return None  # accepted even for a deleted topic, as in real Telegram
+
+    async def check_topic(self, chat_id, thread_id, name):
         if thread_id in self.gone:
             raise TopicGone(thread_id)
 
@@ -86,6 +90,19 @@ def test_switch_makes_a_new_topic_for_a_missing_one(tmp_path):
     assert link.stale is False
     assert link.fail_count == 0
     assert "https://t.me/testbot/501" in channel.sent[-1][1]
+
+
+def test_switch_keeps_a_live_topic(tmp_path):
+    channel = FakeChannel()
+    engine, store = make_engine(tmp_path, channel)
+    conv = store.create_conversation(name="Music", model=MODEL)
+    store.link_topic(conv.id, CHAT_ID, 10)
+
+    run(engine._cmd_switch(command("switch", "Music"), None))
+
+    assert channel.created == []
+    assert store.get_topic(conv.id).message_thread_id == 10
+    assert "https://t.me/testbot/10" in channel.sent[-1][1]
 
 
 def test_failed_recovery_is_shown_in_chats(tmp_path):

@@ -29,7 +29,9 @@ def _thread_kwargs(thread_id: int | None) -> dict:
 def _is_gone(err: BadRequest, thread_id: int | None) -> bool:
     """True when Telegram says the topic a message was sent to no longer exists."""
     text = str(err).lower()
-    return thread_id is not None and "thread" in text and "not found" in text
+    if thread_id is None:
+        return False
+    return "thread not found" in text or "topic_id_invalid" in text
 
 
 class TelegramChannel(Channel):
@@ -175,6 +177,22 @@ class TelegramChannel(Channel):
             )
         except BadRequest as e:
             if _is_gone(e, thread_id):
+                raise TopicGone(thread_id) from e
+            raise
+
+    async def check_topic(self, chat_id: int, thread_id: int, name: str) -> None:
+        """Raise TopicGone if Telegram no longer has this topic. Otherwise rename the topic
+        to `name` (nothing changes when the name already matches).
+        Typing actions don't fail for deleted topics, so this call is the check."""
+        try:
+            await self._app.bot.edit_forum_topic(
+                chat_id=chat_id, message_thread_id=thread_id, name=name[:TOPIC_NAME_LIMIT]
+            )
+        except BadRequest as e:
+            text = str(e).lower()
+            if "not modified" in text or "not_modified" in text:
+                return  # the topic exists and already has this name
+            if "topic_id_invalid" in text or "thread not found" in text:
                 raise TopicGone(thread_id) from e
             raise
 

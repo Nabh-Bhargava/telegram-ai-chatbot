@@ -248,12 +248,13 @@ class ChatEngine:
 
     async def _topic_ready(self, chat_id: int, conv: Conversation) -> bool:
         """Topic mode: check that the chat's topic still exists, and make a new one if not.
-        The check is a typing action, which the user does not see as a message."""
+        The check renames the topic to the chat's current name, which changes nothing when
+        the names already match. Telegram answers Topic_id_invalid for a deleted topic."""
         link = self.store.get_topic(conv.id)
         if link is None:
             return False
         try:
-            await self.channel.typing(chat_id, thread_id=link.message_thread_id)
+            await self.channel.check_topic(chat_id, link.message_thread_id, conv.name)
         except TopicGone:
             return await self._recover_topic(chat_id, conv) is not None
         if link.stale:

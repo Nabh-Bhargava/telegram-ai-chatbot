@@ -16,6 +16,9 @@ class FakeChannel:
     topics_enabled = True
     bot_username = "testbot"
 
+    async def check_topic(self, chat_id, thread_id, name):
+        return None  # the topic exists in these tests
+
     def __init__(self):
         self.sent = []  # (chat_id, text, thread_id)
         self.topics = []  # (chat_id, name)

@@ -177,6 +177,8 @@ messages that match a new question are also searched and added to the prompt.
 | "I couldn't create a topic" | Check Threaded Mode in BotFather, then try again. |
 | `/chats` shows "topic missing" for a chat | Send `/switch <name>`. The bot makes a new topic for it. |
 | "Topics are now off until the bot restarts" | Check Threaded Mode in BotFather, then restart the bot. |
+| `install.bat` says "No module named pip" | Delete the `.venv` folder in the project, then run `install.bat` again. |
+| Telegram says "Conflict", or the bot doesn't reply | Only one copy of the bot can run with a token. Close any other `start.bat` window, then start it again. |
 
 ## Privacy
 

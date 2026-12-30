@@ -135,8 +135,6 @@ confusing. Keep the default, `auto`.
 
 ## Passkeys
 
-## Passkeys
-
 The bot only answers its owner. The first valid passkey used with `/start` makes that person the owner, and the bot ignores everyone else after that.
 
 To get a passkey, ask the person who shared this project with you. They will send you one privately.
